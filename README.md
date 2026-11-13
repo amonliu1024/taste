@@ -119,7 +119,7 @@ TASTE_HOME="$(mktemp -d)" node dist-node/server/index.js
 pnpm test
 ```
 
-`pnpm test` 会先生成生产构建，再使用临时 `TASTE_HOME` 验证存储状态机、HTTP 接口和 CLI 安全边界，不会读取或修改正式 Runtime。
+`pnpm test` 先运行 TypeScript 与 Vite 生产构建，再通过临时 `TASTE_HOME` 覆盖存储状态机、备份恢复、图片处理、HTTP 访问边界与导出、CLI 缺配置保护、鉴权、回执重试、远程导入及独立安装，不会读取或修改正式 Runtime。CI 在 macOS 与 Ubuntu 上各跑一遍；HEIC 夹具依赖 `sips` 生成，Linux 上跳过该用例。画布和最终 CSS 变化还需要在生产构建上进行真实浏览器验证。
 
 ## 仓库结构
 

@@ -18,7 +18,7 @@ taste CLI ────────┘                                  v
                                                                └ Chrome（HTML 截图）
 ```
 
-CLI 始终连接服务器，缺少连接配置或凭据时直接报错。开发与测试通过独立服务入口显式设置临时 `TASTE_HOME`；客户端仍经 HTTP 访问该隔离服务。本文描述当前代码；正式服务器的配置切换按[维护说明](docs/operations/client-server.md)执行。
+CLI 始终连接服务器，缺少连接配置或凭据时直接报错。开发与测试通过独立服务入口显式设置临时 `TASTE_HOME`；客户端仍经 HTTP 访问该隔离服务。正式服务器的配置切换按[维护说明](docs/operations/client-server.md)执行。
 
 ## 模块
 
@@ -87,6 +87,6 @@ CLI 的每个写请求携带 UUID `Idempotency-Key`。HTTP 路由将同步业务
 - 网页会话 Cookie 为 HttpOnly、SameSite=Strict，对外 HTTPS 时使用 Secure；Token 不进入 URL，客户端请求禁止重定向。
 - Runtime 目录使用仅当前用户可访问的权限创建。
 
-## 构建与验证
+## 构建单元
 
-`app/package.json` 是版本源和构建入口。`pnpm test` 先运行 TypeScript 与 Vite 生产构建，再通过隔离 Runtime 覆盖存储状态机、备份恢复、图片处理、HTTP 访问边界与导出、CLI 缺配置保护、鉴权、回执重试、远程导入及独立安装。CI 在 macOS 与 Ubuntu 上各跑一遍；HEIC 夹具依赖 `sips` 生成，Linux 上跳过该用例。画布和最终 CSS 变化还需要在生产构建上进行真实浏览器验证。
+`app/package.json` 是版本源和构建入口；React 前端、HTTP 服务与 CLI 在同一仓内构建。
