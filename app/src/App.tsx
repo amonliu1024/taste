@@ -31,7 +31,7 @@ interface GroupPress {
 
 export default function App() {
   const [items, setItems] = useState<ItemRecord[]>([]);
-  const [forms, setForms] = useState<FormRecord[]>([]);
+  const [forms, setForms] = useState<FormRecord[] | null>(null);
   const [query, setQuery] = useState("");
   const [form, setForm] = useState<string | null>(null);
   const visibleItems = useMemo(() => (form ? items.filter((item) => item.tags.includes(form)) : items), [items, form]);
@@ -39,6 +39,7 @@ export default function App() {
   const [drawer, setDrawer] = useState<Drawer>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [loading, setLoading] = useState(true);
+  const libraryLoading = loading || forms === null;
   const [toast, setToast] = useState<{ text: string; kind: "error" | "success" } | null>(null);
   const [draggedItemId, setDraggedItemId] = useState<string | null>(null);
   const [dragPosition, setDragPosition] = useState<{ id: string; top: number; left: number } | null>(null);
@@ -51,6 +52,7 @@ export default function App() {
   const previousCardRectsRef = useRef(new Map<string, DOMRect>());
   const cardAnimationsRef = useRef(new Map<string, Animation>());
   const loadGenerationRef = useRef(0);
+  const formsGenerationRef = useRef(0);
   const errorTimerRef = useRef<number | null>(null);
   const itemOrderKey = items.map((item) => item.id).join("\0");
 
@@ -66,15 +68,23 @@ export default function App() {
     previousCardRectsRef.current = nextRects;
   }, [cancelCardAnimations]);
 
+  const showToast = useCallback((text: string, kind: "error" | "success") => {
+    if (errorTimerRef.current !== null) window.clearTimeout(errorTimerRef.current);
+    setToast({ text, kind });
+    errorTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      errorTimerRef.current = null;
+    }, 4200);
+  }, []);
+  const showError = useCallback((message: string) => showToast(message, "error"), [showToast]);
+  const showSuccess = useCallback((message: string) => showToast(message, "success"), [showToast]);
+
   const load = useCallback(async (search = query, minimumMs = 0) => {
     const generation = ++loadGenerationRef.current;
     const startedAt = Date.now();
     try {
-      const [next, nextForms] = await Promise.all([api.items(search), api.forms()]);
-      if (generation === loadGenerationRef.current) {
-        setItems(next);
-        setForms(nextForms);
-      }
+      const next = await api.items(search);
+      if (generation === loadGenerationRef.current) setItems(next);
     } catch (reason) {
       if (generation === loadGenerationRef.current) showError(reason instanceof Error ? reason.message : "无法读取内容库。 ");
     } finally {
@@ -82,12 +92,30 @@ export default function App() {
       if (remaining > 0) await new Promise((resolve) => window.setTimeout(resolve, remaining));
       if (generation === loadGenerationRef.current) setLoading(false);
     }
-  }, [query]);
+  }, [query, showError]);
+
+  const loadForms = useCallback(async () => {
+    const generation = ++formsGenerationRef.current;
+    try {
+      const next = await api.forms();
+      if (generation === formsGenerationRef.current) setForms(next);
+    } catch (reason) {
+      if (generation !== formsGenerationRef.current) return;
+      setForms((current) => current ?? []);
+      showError(reason instanceof Error ? reason.message : "无法读取形态目录。");
+    }
+  }, [showError]);
+
+  useEffect(() => { void loadForms(); }, [loadForms]);
 
   useEffect(() => {
+    if (!query) {
+      void load(query);
+      return;
+    }
     const timer = window.setTimeout(() => load(query), 180);
     return () => window.clearTimeout(timer);
-  }, [query]);
+  }, [load, query]);
 
   useEffect(() => {
     function keyboard(event: KeyboardEvent) {
@@ -133,6 +161,7 @@ export default function App() {
   }, []);
 
   useLayoutEffect(() => {
+    if (selected || pendingScrollRestoreRef.current !== null) return;
     cancelCardAnimations();
     const nextRects = new Map<string, DOMRect>();
     cardElementsRef.current.forEach((element, id) => {
@@ -160,30 +189,25 @@ export default function App() {
       animation.oncancel = forget;
     });
     previousCardRectsRef.current = nextRects;
-  }, [cancelCardAnimations, draggedItemId, itemOrderKey]);
+  }, [cancelCardAnimations, draggedItemId, itemOrderKey, selected]);
 
   useLayoutEffect(() => {
-    if (selected || loading || pendingScrollRestoreRef.current === null) return;
+    if (selected || libraryLoading || pendingScrollRestoreRef.current === null) return;
     const scrollTop = pendingScrollRestoreRef.current;
-    pendingScrollRestoreRef.current = null;
-    window.requestAnimationFrame(() => window.scrollTo(0, scrollTop));
-  }, [loading, selected]);
-
-  const showToast = useCallback((text: string, kind: "error" | "success") => {
-    if (errorTimerRef.current !== null) window.clearTimeout(errorTimerRef.current);
-    setToast({ text, kind });
-    errorTimerRef.current = window.setTimeout(() => {
-      setToast(null);
-      errorTimerRef.current = null;
-    }, 4200);
-  }, []);
-  const showError = useCallback((message: string) => showToast(message, "error"), [showToast]);
-  const showSuccess = useCallback((message: string) => showToast(message, "success"), [showToast]);
+    const frame = window.requestAnimationFrame(() => {
+      pendingScrollRestoreRef.current = null;
+      window.scrollTo(0, scrollTop);
+      refreshCardRectBaseline();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [libraryLoading, refreshCardRectBaseline, selected]);
 
   async function frontItem(itemId: string) {
     const previous = items;
     const item = items.find((candidate) => candidate.id === itemId);
     if (!item) return;
+    // A refresh started before the reorder can still contain the old order.
+    loadGenerationRef.current += 1;
     cancelCardAnimations();
     setItems([item, ...items.filter((candidate) => candidate.id !== itemId)]);
     try {
@@ -282,6 +306,8 @@ export default function App() {
 
   function beginGroupPress(event: ReactPointerEvent<HTMLElement>, itemId: string) {
     if (query || form || event.button !== 0 || (event.target as HTMLElement).closest(".card-order-actions")) return;
+    // Keep the order stable from pointer-down through the drag's optimistic update.
+    loadGenerationRef.current += 1;
     const masonryEl = document.querySelector<HTMLElement>(".masonry");
     const masonryRect = masonryEl?.getBoundingClientRect();
     const press: GroupPress = {
@@ -321,6 +347,20 @@ export default function App() {
     setSelected(item);
   }
 
+  function leaveDetail(withTransition = false) {
+    pendingScrollRestoreRef.current = libraryScrollRef.current;
+    if (withTransition) setLoading(true);
+    setSelected(null);
+    void load(query, withTransition ? 240 : 0);
+    void loadForms();
+  }
+
+  const updateDetail = useCallback((item: ItemRecord) => {
+    setSelected((current) => current?.id === item.id ? item : current);
+    if (!query) setItems((current) => current.map((entry) => entry.id === item.id ? item : entry));
+  }, [query]);
+  const refreshItems = useCallback(() => { void load(); }, [load]);
+
   function toggleDrawer(kind: Exclude<Drawer, null>) {
     if (drawer !== kind) libraryScrollRef.current = window.scrollY;
     setDrawer(drawer === kind ? null : kind);
@@ -330,70 +370,67 @@ export default function App() {
     finishGroupPress("cancel");
     cancelCardAnimations();
     loadGenerationRef.current += 1;
+    formsGenerationRef.current += 1;
     if (errorTimerRef.current !== null) window.clearTimeout(errorTimerRef.current);
     if (suppressGestureFrameRef.current !== null) window.cancelAnimationFrame(suppressGestureFrameRef.current);
   }, [cancelCardAnimations, finishGroupPress]);
 
-  if (selected) {
-    return (
-      <>
+  return (
+    <>
+      <div className="app-shell" hidden={selected !== null}>
+        <header className="topbar">
+          <a className="wordmark" href="/" aria-label="Taste 首页"><img src="/taste-mark.svg?v=2" alt="" /></a>
+          <div className="search-wrap">
+            <SearchIcon />
+            <input id="library-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索标题、备注或标签" autoComplete="off" />
+            {query && <button className="clear-search" onClick={() => setQuery("")} aria-label="清空搜索"><CloseIcon /></button>}
+          </div>
+          <div className="top-actions">
+            <button className="icon-button" onClick={() => setImportOpen(true)} aria-label="新建内容组"><PlusIcon /></button>
+            <button className={`icon-button ${drawer === "staging" ? "is-active" : ""}`} onClick={() => toggleDrawer("staging")} aria-label="暂存区"><TrayIcon /></button>
+            <button className={`icon-button danger-icon ${drawer === "trash" ? "is-active" : ""}`} onClick={() => toggleDrawer("trash")} aria-label="废纸篓"><TrashIcon /></button>
+          </div>
+        </header>
+
+        <main className="library-main">
+          {!libraryLoading && <FormIndex items={items} forms={forms ?? []} active={form} onSelect={setForm} />}
+          {libraryLoading ? (
+            <LibrarySkeleton />
+          ) : visibleItems.length === 0 ? (
+            <div className="quiet-state">
+              <span>{query || form ? "没有匹配的内容" : "内容库还是空的"}</span>
+              {!query && !form && <button onClick={() => setImportOpen(true)}>新建第一个内容组</button>}
+            </div>
+          ) : (
+            <MasonryWall
+              items={visibleItems}
+              draggedItemId={draggedItemId}
+              dragPosition={dragPosition}
+              onOpen={openItem}
+              onFront={frontItem}
+              onPress={beginGroupPress}
+              onLayoutSettled={refreshCardRectBaseline}
+              register={(itemId, element) => { if (element) cardElementsRef.current.set(itemId, element); else cardElementsRef.current.delete(itemId); }}
+            />
+          )}
+        </main>
+
+        {!selected && drawer && <LibraryDrawer kind={drawer} items={items} onClose={() => setDrawer(null)} onChanged={refreshItems} onOpen={setSelected} onError={showError} />}
+        {!selected && importOpen && <ImportDialog onClose={() => setImportOpen(false)} onImported={(item) => { setImportOpen(false); refreshItems(); enterDetail(item); }} onError={showError} />}
+      </div>
+      {selected && (
         <CanvasView
           item={selected}
           allItems={items}
-          onBack={(withTransition = false) => { pendingScrollRestoreRef.current = libraryScrollRef.current; setLoading(true); setSelected(null); void load(query, withTransition ? 240 : 0); }}
-          onChange={setSelected}
-          onLibraryChange={() => load()}
+          onBack={leaveDetail}
+          onChange={updateDetail}
+          onLibraryChange={refreshItems}
           onError={showError}
           onSuccess={showSuccess}
         />
-        {toast && <div className={`toast ${toast.kind === "success" ? "is-success" : ""}`} role={toast.kind === "error" ? "alert" : "status"}>{toast.text}</div>}
-      </>
-    );
-  }
-
-  return (
-    <div className="app-shell">
-      <header className="topbar">
-        <a className="wordmark" href="/" aria-label="Taste 首页"><img src="/taste-mark.svg?v=2" alt="" /></a>
-        <div className="search-wrap">
-          <SearchIcon />
-          <input id="library-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索标题、备注或标签" autoComplete="off" />
-          {query && <button className="clear-search" onClick={() => setQuery("")} aria-label="清空搜索"><CloseIcon /></button>}
-        </div>
-        <div className="top-actions">
-          <button className="icon-button" onClick={() => setImportOpen(true)} aria-label="新建内容组"><PlusIcon /></button>
-          <button className={`icon-button ${drawer === "staging" ? "is-active" : ""}`} onClick={() => toggleDrawer("staging")} aria-label="暂存区"><TrayIcon /></button>
-          <button className={`icon-button danger-icon ${drawer === "trash" ? "is-active" : ""}`} onClick={() => toggleDrawer("trash")} aria-label="废纸篓"><TrashIcon /></button>
-        </div>
-      </header>
-
-      <main className="library-main">
-        {!loading && <FormIndex items={items} forms={forms} active={form} onSelect={setForm} />}
-        {loading ? (
-          <LibrarySkeleton />
-        ) : visibleItems.length === 0 ? (
-          <div className="quiet-state">
-            <span>{query || form ? "没有匹配的内容" : "内容库还是空的"}</span>
-            {!query && !form && <button onClick={() => setImportOpen(true)}>新建第一个内容组</button>}
-          </div>
-        ) : (
-          <MasonryWall
-            items={visibleItems}
-            draggedItemId={draggedItemId}
-            dragPosition={dragPosition}
-            onOpen={openItem}
-            onFront={frontItem}
-            onPress={beginGroupPress}
-            onLayoutSettled={refreshCardRectBaseline}
-            register={(itemId, element) => { if (element) cardElementsRef.current.set(itemId, element); else cardElementsRef.current.delete(itemId); }}
-          />
-        )}
-      </main>
-
-      {drawer && <LibraryDrawer kind={drawer} items={items} onClose={() => setDrawer(null)} onChanged={() => load()} onOpen={setSelected} onError={showError} />}
-      {importOpen && <ImportDialog onClose={() => setImportOpen(false)} onImported={(item) => { setImportOpen(false); load(); enterDetail(item); }} onError={showError} />}
+      )}
       {toast && <div className={`toast ${toast.kind === "success" ? "is-success" : ""}`} role={toast.kind === "error" ? "alert" : "status"}>{toast.text}</div>}
-    </div>
+    </>
   );
 }
 
@@ -445,7 +482,9 @@ function MasonryWall({ items, draggedItemId, dragPosition, onOpen, onFront, onPr
   useLayoutEffect(() => {
     const wall = wallRef.current;
     if (!wall) return;
-    const update = () => setWallWidth(wall.clientWidth);
+    const update = () => {
+      if (wall.clientWidth > 0) setWallWidth(wall.clientWidth);
+    };
     update();
     const observer = new ResizeObserver(update);
     observer.observe(wall);

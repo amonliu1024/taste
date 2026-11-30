@@ -53,7 +53,6 @@ function previewPixelWidth(asset: AssetRecord): number {
 // 避免缩放来回切换 src 造成反复变糊，滚出视口才卸载。
 function wantsOriginal(asset: AssetRecord, viewport: Viewport, loaded: boolean): boolean {
   if (asset.kind !== "image" || !asset.width || !asset.height) return false;
-  if (!isNearViewport(asset, viewport)) return false;
   if (loaded) return true;
   const devicePixels = asset.canvasWidth * viewport.scale * (window.devicePixelRatio || 1);
   return devicePixels > previewPixelWidth(asset) * 0.9;
@@ -151,6 +150,7 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
   const [assets, setAssets] = useState(item.assets);
   const assetsRef = useRef(item.assets);
   const [viewport, setViewport] = useState<Viewport>({ x: 80, y: 96, scale: 0.85 });
+  const [viewportReady, setViewportReady] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   // 工具条挂在最后一次点击的素材上，但动作作用于整个选择。
   const [anchorId, setAnchorId] = useState<string | null>(null);
@@ -164,8 +164,9 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
   const [tagDraft, setTagDraft] = useState("");
   const [panelOpen, setPanelOpen] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [staged, setStaged] = useState<AssetRecord[]>([]);
+  const [staged, setStaged] = useState<AssetRecord[] | "loading" | "error">("loading");
   const [stagedOpen, setStagedOpen] = useState(false);
+  const [stagedRevision, setStagedRevision] = useState(0);
   const [adding, setAdding] = useState(false);
   const [addFeedback, setAddFeedback] = useState("");
   const titleRef = useRef(item.title);
@@ -228,6 +229,7 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
   // Take the entry framing once after the detail canvas has real dimensions. Asset movement must not retrigger it.
   useLayoutEffect(() => {
     applyView("enter");
+    setViewportReady(true);
   }, [item.id]);
 
   const persistDraft = useCallback(async (): Promise<void> => {
@@ -244,8 +246,7 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
     const pending = (async () => {
       const updated = await api.updateItem(item.id, patch);
       lastSavedRef.current = snapshot;
-      onChange({ ...updated, assets: assetsRef.current });
-      onLibraryChange();
+      onChange(updated);
     })();
     savePromiseRef.current = pending;
     try {
@@ -260,7 +261,7 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
     if (JSON.stringify({ title: titleRef.current, note: noteRef.current, tags: tagsRef.current }) !== lastSavedRef.current) {
       await persistDraft();
     }
-  }, [item.id, onChange, onError, onLibraryChange]);
+  }, [item.id, onChange, onError]);
 
   useEffect(() => {
     const snapshot = JSON.stringify({ title, note, tags });
@@ -283,15 +284,18 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
 
   const otherItems = useMemo(() => allItems.filter((candidate) => candidate.id !== item.id), [allItems, item.id]);
 
-  const loadStaged = useCallback(async () => {
-    try {
-      setStaged(await api.staged());
-    } catch (error) {
+  useEffect(() => {
+    if (!stagedOpen) return;
+    let active = true;
+    void api.staged().then((next) => {
+      if (active) setStaged(next);
+    }, (error: unknown) => {
+      if (!active) return;
+      setStaged("error");
       onError(error instanceof Error ? error.message : "暂存区读取失败。 ");
-    }
-  }, [onError]);
-
-  useEffect(() => { void loadStaged(); }, [loadStaged]);
+    });
+    return () => { active = false; };
+  }, [onError, stagedOpen, stagedRevision]);
 
   useEffect(() => () => {
     if (longPressTimer.current !== null) window.clearTimeout(longPressTimer.current);
@@ -641,6 +645,7 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
       setAssets(updated.assets);
     } catch {
       onBack(true);
+      return;
     }
     onLibraryChange();
   }
@@ -650,7 +655,7 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
       await action();
       clearSelection();
       await refreshOrExit();
-      await loadStaged();
+      setStagedRevision((current) => current + 1);
     } catch (error) {
       onError(error instanceof Error ? error.message : "操作失败。 ");
     }
@@ -868,7 +873,7 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
                 </>
               ) : asset.kind === "html" && !asset.hasPreview ? (
                 <div className="canvas-html-placeholder"><span>HTML</span><small>{asset.name}</small></div>
-              ) : (
+              ) : viewportReady && isNearViewport(asset, viewport) && (
                 <div className="node-media">
                   <CroppedImage asset={asset} fit="contain" src={asset.previewUrl} alt={asset.name} draggable={false} />
                   {wantsOriginal(asset, viewport, loadedOriginals.has(asset.id)) && (
@@ -966,14 +971,21 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
           <div className="material-actions">
           <button className="material-icon-button" disabled={adding} title="添加素材副本" aria-label="添加素材副本" onClick={() => fileInputRef.current?.click()}><AddMaterialIcon /></button>
           <input ref={fileInputRef} className="visually-hidden" tabIndex={-1} type="file" accept="image/*,.html,.htm" multiple onChange={(event) => { const files = [...(event.target.files ?? [])]; event.target.value = ""; void addFiles(files); }} />
-          <button className={`material-icon-button ${stagedOpen ? "is-active" : ""}`} title="添加暂存区素材" aria-label="添加暂存区素材" onClick={() => setStagedOpen((value) => !value)}><AddStagedIcon /></button>
+          <button className={`material-icon-button ${stagedOpen ? "is-active" : ""}`} title="添加暂存区素材" aria-label="添加暂存区素材" onClick={() => {
+            if (!stagedOpen) setStaged("loading");
+            setStagedOpen(!stagedOpen);
+          }}><AddStagedIcon /></button>
           <ConfirmPopover message="将整个内容组移到废纸篓？" onConfirm={() => act(() => api.trashItem(item.id))} trigger={<button className="material-icon-button danger-icon" title="将内容组移到废纸篓" aria-label="将内容组移到废纸篓"><TrashIcon /></button>} />
           </div>
           {addFeedback && <div className="material-feedback" role="status">{addFeedback}</div>}
           {stagedOpen && (
             <section className="staged-picker" aria-label="暂存区素材">
-              <div className="staged-picker-head"><strong>暂存区素材</strong><span>{staged.length}</span></div>
-              {staged.length === 0 ? (
+              <div className="staged-picker-head"><strong>暂存区素材</strong>{Array.isArray(staged) && <span>{staged.length}</span>}</div>
+              {staged === "loading" ? (
+                <div className="staged-picker-empty" role="status">正在读取暂存区…</div>
+              ) : staged === "error" ? (
+                <div className="staged-picker-empty">无法读取暂存区</div>
+              ) : staged.length === 0 ? (
                 <div className="staged-picker-empty"><EmptyStagedIcon /><span>暂存区暂无素材</span></div>
               ) : (
                 <div className="staged-picker-list">

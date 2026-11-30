@@ -88,6 +88,45 @@ test("HTTP uses the store contract and blocks cross-origin writes", async () => 
   }
 });
 
+test("HTTP negotiates gzip for large item lists", async () => {
+  const root = mkdtempSync(join(tmpdir(), "taste-http-gzip-"));
+  const server = createTasteHttpServer({ home: join(root, "runtime"), webRoot: join(root, "web") });
+  const address = await server.listen(0);
+  const base = `http://127.0.0.1:${address.port}`;
+  const list = (acceptEncoding: string, query = "") => fetch(`${base}/api/items?q=${encodeURIComponent(query)}`, {
+    headers: { "accept-encoding": acceptEncoding },
+  });
+  try {
+    const small = await list("gzip");
+    assert.equal(small.headers.get("content-encoding"), null);
+    assert.deepEqual(await small.json(), { items: [] });
+
+    for (let index = 0; index < 12; index += 1) {
+      server.store.createItem(`内容组 ${index}`, "列表压缩样本。".repeat(50), ["网页"]);
+    }
+    const plain = await list("identity");
+    assert.equal(plain.headers.get("content-encoding"), null);
+    assert.equal(plain.headers.get("vary"), "Accept-Encoding");
+    const expected = await plain.json();
+
+    const compressed = await list("br, GZIP", "网页");
+    assert.equal(compressed.status, 200);
+    assert.equal(compressed.headers.get("content-encoding"), "gzip");
+    assert.equal(compressed.headers.get("vary"), "Accept-Encoding");
+    assert.equal(compressed.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await compressed.json(), expected);
+
+    for (const header of ["", "br", "gzip;q=0, *;q=1", "gzip;q=0.5, identity;q=1"]) {
+      const response = await list(header);
+      assert.equal(response.headers.get("content-encoding"), null, header);
+      assert.deepEqual(await response.json(), expected);
+    }
+  } finally {
+    await server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("HTTP manages the forms list", async () => {
   const root = mkdtempSync(join(tmpdir(), "taste-http-"));
   const server = createTasteHttpServer({ home: join(root, "runtime"), webRoot: join(root, "web") });

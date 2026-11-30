@@ -1,11 +1,13 @@
 import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from "node:http";
 import { extname, join, normalize } from "node:path";
 import type { AddressInfo } from "node:net";
 import { LibraryStore } from "./library.js";
 import { zipFiles } from "./zip.js";
 import { Access, HttpError, LOGIN_PAGE } from "./auth.js";
 import { createHash } from "node:crypto";
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
 
 type Json = Record<string, unknown>;
 const HTML_SANDBOX = "sandbox allow-scripts; default-src 'self' data: blob: https:; style-src 'unsafe-inline' 'self' https:; script-src 'unsafe-inline' 'unsafe-eval' 'self' https:; img-src 'self' data: blob: https:; font-src 'self' data: https:";
@@ -25,12 +27,43 @@ const CONTENT_TYPES: Record<string, string> = {
   ".json": "application/json; charset=utf-8",
 };
 
-function json(response: ServerResponse, status: number, value: unknown): void {
+function sendJson(response: ServerResponse, status: number, payload: string | Buffer, headers: OutgoingHttpHeaders = {}): void {
   response.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
+    ...headers,
   });
-  response.end(JSON.stringify(value));
+  response.end(payload);
+}
+
+function json(response: ServerResponse, status: number, value: unknown): void {
+  sendJson(response, status, JSON.stringify(value));
+}
+
+const gzipAsync = promisify(gzip);
+const MIN_GZIP_BYTES = 4 * 1024;
+
+function acceptsGzip(header = ""): boolean {
+  const weights = new Map<string, number>();
+  for (const entry of header.toLowerCase().split(",")) {
+    const coding = entry.trim().match(/^([\w*-]+)(?:\s*;\s*q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?$/);
+    if (coding) weights.set(coding[1], Number(coding[2] ?? 1));
+  }
+  const gzipWeight = weights.get("gzip") ?? weights.get("*") ?? 0;
+  return gzipWeight > 0 && gzipWeight >= (weights.get("identity") ?? 0);
+}
+
+async function sendItemList(request: IncomingMessage, response: ServerResponse, value: unknown): Promise<void> {
+  const payload = JSON.stringify(value);
+  const headers = { vary: "Accept-Encoding" };
+  if (acceptsGzip(request.headers["accept-encoding"]) && Buffer.byteLength(payload) >= MIN_GZIP_BYTES) {
+    const compressed = await gzipAsync(payload, { level: 1 }).catch(() => null);
+    if (compressed) {
+      sendJson(response, 200, compressed, { ...headers, "content-encoding": "gzip" });
+      return;
+    }
+  }
+  sendJson(response, 200, payload, headers);
 }
 
 function errorMessage(error: unknown): string {
@@ -163,7 +196,7 @@ export function createTasteHttpServer(options: { home?: string; webRoot?: string
         return;
       }
       if (method === "GET" && path === "/api/items") {
-        json(response, 200, { items: store.listItems(url.searchParams.get("q") ?? "") });
+        await sendItemList(request, response, { items: store.listItems(url.searchParams.get("q") ?? "") });
         return;
       }
       if (method === "POST" && path === "/api/items") {
