@@ -15,7 +15,7 @@ taste CLI ────────┘                                  v
                                                    │        └───── Runtime 文件
                                                    └─ preview ─ image-worker（sharp）
                                                                ├ heif-dec / heif-convert（HEIC）
-                                                               └ Chrome（HTML 截图）
+                                                               └ Chrome（HTML 与网站截图）
 ```
 
 CLI 始终连接服务器，缺少连接配置或凭据时直接报错。开发与测试通过独立服务入口显式设置临时 `TASTE_HOME`；客户端仍经 HTTP 访问该隔离服务。正式服务器的配置切换按[维护说明](docs/operations/client-server.md)执行。
@@ -29,7 +29,8 @@ CLI 始终连接服务器，缺少连接配置或凭据时直接报错。开发�
 - `app/server/maintenance.ts`：显式指定 Runtime 的预览重建维护入口。
 - `app/server/zip.ts`：以 STORE 方式打包多选导出，文件名按 UTF-8 标记写入。
 - `app/server/library.ts`：内容组、素材、排序、布局、路径与文件生命周期的唯一技术 Owner，也承担预览重建（`regeneratePreviews`）与持久化请求回执。
-- `app/server/preview.ts`：图片尺寸、预览、自动去边检测和 HTML 截图的入口。裁切框由 `library.ts` 的 `setAssetCrop` 统一写入，前端 `app/src/media.tsx` 统一按裁切框显示预览与原图。导入时把 HEIC/HEIF 转为 JPEG 保存，去重仍按来源文件哈希。
+- `app/server/preview.ts`：图片尺寸、预览、自动去边检测、HTML 与网站截图的入口。裁切框由 `library.ts` 的 `setAssetCrop` 统一写入，前端 `app/src/media.tsx` 统一按裁切框显示预览与原图。导入时把 HEIC/HEIF 转为 JPEG 保存，去重仍按来源文件哈希。
+- `app/server/capture-network.ts`：校验网站协议与目的地址，截图浏览器通过独立的回环代理访问站点、跳转地址和页面资源。代理只连接核验过的公开 IP。
 - `app/server/image-worker.ts`：sharp 只有异步接口，而导入在同步事务里运行，`preview.ts` 用同步子进程调用它，调用方保持同步且与平台无关。HEIC 使用 HEVC 编码，sharp 自带的 libheif 不含该解码器，交给 Linux 的 `heif-dec`/`heif-convert` 或 macOS 的 `sips`。
 - `app/server/runtime.ts`：解析并创建仓库外的 Runtime 目录。
 
@@ -61,13 +62,13 @@ previews/<asset-id>.<webp|jpg>
 
 ## 数据与文件生命周期
 
-内容组拥有标题、备注、标签、人工顺序和零到多个素材。每个素材保存文件状态、所属内容组和画布布局；同一文件哈希全局唯一。
+内容组拥有标题、备注、标签、人工顺序、可空网址和零到多个素材。每个素材保存文件状态、所属内容组和画布布局。启动旧库时给 `items` 增加可空的 `url` 和 `capture_asset_id`，后者记录当前首屏截图素材。网址规范化后在活跃内容组中唯一，同一文件哈希全局唯一。
 
 `LibraryStore` 在事务中维护以下不变量：
 
 - 活跃素材必须属于活跃内容组。
 - 暂存或独立废弃素材不属于内容组。
-- 移走最后一个素材时删除空内容组。
+- 移走最后一个素材时删除空内容组，有网址的内容组仍保留。
 - 完整排序更新必须精确包含全部活跃内容组。
 - 上传内容先落到 `.incoming/`，复制后校验哈希，整组素材在同一事务内入库，失败时清理全部中间文件。
 
@@ -75,7 +76,7 @@ previews/<asset-id>.<webp|jpg>
 
 ## 请求回执
 
-CLI 的每个写请求携带 UUID `Idempotency-Key`。HTTP 路由将同步业务操作交给 `LibraryStore.executeRequest`，请求编号、客户端、方法/路径/正文摘要、响应与业务数据在同一个 SQLite 事务中提交。重复编号和相同请求返回原响应；不同客户端或内容返回 409。已有业务事务使用 savepoint 嵌入请求事务，导入文件的回滚及废纸篓文件的提交清理也由该事务统一协调。回执没有自动过期，随数据库备份和恢复。
+CLI 的每个写请求携带 UUID `Idempotency-Key`。HTTP 路由将同步业务操作交给 `LibraryStore.executeRequest`，请求编号、客户端、方法/路径/正文摘要、响应与业务数据在同一个 SQLite 事务中提交。重复编号和相同请求返回原响应；不同客户端或内容返回 409。网站截图在写事务开始前生成在 `.incoming/`，事务中按普通图片导入并切换封面。已有业务事务使用 savepoint 嵌入请求事务，导入文件的回滚及废纸篓文件的提交清理也由该事务统一协调。回执没有自动过期，随数据库备份和恢复。
 
 ## 安全边界
 

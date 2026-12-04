@@ -12,8 +12,8 @@ Taste 把图片和单体 HTML 收进统一 Runtime：用极简素材墙浏览，
 
 ## 主要能力
 
-- 用无卡片边框的瀑布流浏览图片和单体 HTML，按标题、备注与标签搜索。
-- 以内容组管理一个或多个素材，并持久化标题、备注、标签和人工顺序。
+- 用无卡片边框的瀑布流浏览图片和单体 HTML，按标题、备注、标签和网址搜索。
+- 以内容组管理素材，并保存标题、备注、标签和人工顺序。收藏网站会保存网址和首屏截图，截图失败仍可保存网址。
 - 在无限画布上平移、缩放、多选、框选、对齐、调整尺寸和重新排布素材。
 - 在内容组、暂存区和废纸篓之间移动素材；永久删除需要二次确认。
 - 通过 `taste` CLI 使用与浏览器相同的导入、查询、编辑和文件生命周期能力。
@@ -72,8 +72,11 @@ taste search "编辑感"
 taste create --title "待补素材" --note "稍后整理" --tag 待整理
 taste import ./a.png ./b.png --title "同一组参考" --tag UI
 taste import ./demo.html --copy
+taste link add https://example.com --note "首页版式" --tag 版式
+taste link recapture <item-id>
 taste tags
 taste update <item-id> --title "新标题" --tags "UI,仪表盘"
+taste update <item-id> --url ""
 taste asset move <asset-id> <item-id|staged>
 taste asset rename <asset-id> "新名称"
 taste asset crop <asset-id> off
@@ -92,6 +95,8 @@ taste backup lab --to /Volumes/Disk/taste
 
 CLI 导入把文件内容上传给服务，服务端确认入库后默认删除本机源文件；需要保留原文件时传入 `--copy`。浏览器上传始终复制。导出交给浏览器下载，单个素材是原文件，多选打成一个 zip。SQLite 和 Runtime 内部路径不是公共接口。
 
+`taste link add` 接受公开的 HTTP 或 HTTPS 网址，标题默认取网页标题，失败时回退到域名。截图以普通图片入库。若首屏变化，`taste link recapture` 更新封面，旧截图可从废纸篓恢复。用 `taste update <item-id> --url <新网址>` 修改网址，传空字符串可清空。
+
 ### 让 Agent 导入
 
 [skills/taste-import/](skills/taste-import/SKILL.md) 是配套的 Agent Skill，规定 Agent 导入或整理素材时如何命名、分组、打形态标签和记录来源。修改后运行部署脚本，把 `skills/` 下的全部 Skill 同步到 cc-switch（`~/.cc-switch/skills`）和 SmartWork（`~/.SmartWork/skills`），目标目录中仓库已删除的文件会一并清理：
@@ -106,7 +111,7 @@ scripts/deploy-skills.sh
 
 只监听回环地址、经反向代理对外的单人应用。React 页面和 `taste` CLI 的素材查询、导入与编辑通过同一个 HTTP 服务访问数据；预览重建与备份另走本机或 SSH 路径，见 [ARCHITECTURE.md](ARCHITECTURE.md#模块)。SQLite 与 Runtime 文件不是公共接口。
 
-`app/server/http.ts` 负责路由、请求校验和访问边界，`app/server/library.ts` 是内容组、素材、排序、布局与文件生命周期的唯一技术 Owner，`app/server/preview.ts` 经 sharp 子进程生成图片预览并在可用时调 Chrome 截 HTML，`app/server/runtime.ts` 解析并创建仓库外的 Runtime 目录。模块关系见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+`app/server/http.ts` 负责路由、请求校验和访问边界，`app/server/library.ts` 管理内容组、素材、排序、布局与文件生命周期，`app/server/preview.ts` 经 sharp 子进程生成图片预览，并用 Chrome 截取 HTML 和网站首屏，`app/server/runtime.ts` 解析并创建仓库外的 Runtime 目录。模块关系见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 开发与验证
 

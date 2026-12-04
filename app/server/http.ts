@@ -185,11 +185,14 @@ export function createTasteHttpServer(options: { home?: string; webRoot?: string
       const input = (["POST", "PATCH"].includes(method) || (method === "DELETE" && (Number(request.headers["content-length"]) > 0 || request.headers["transfer-encoding"]))) ? await body(request) : {};
       const key = request.headers["idempotency-key"];
       const digest = createHash("sha256").update(JSON.stringify([method, path, input])).digest("hex");
-      const mutate = (status: number, action: () => unknown) => {
-        const result = store.executeRequest(key, client, digest, () => ({ status, body: action() }));
+      const replyMutation = (result: { status: number; body: unknown }) => {
         if (key) response.setHeader("idempotency-key", key);
         json(response, result.status, result.body);
       };
+      const mutate = (status: number, action: () => unknown) => {
+        replyMutation(store.executeRequest(key, client, digest, () => ({ status, body: action() })));
+      };
+      const mutation = { key, client, digest };
 
       if (method === "GET" && path === "/api/health") {
         json(response, 200, { ok: true });
@@ -207,17 +210,36 @@ export function createTasteHttpServer(options: { home?: string; webRoot?: string
         ) }));
         return;
       }
+      if (method === "POST" && path === "/api/links") {
+        if (typeof input.url !== "string") throw new HttpError(400, "请输入网址。");
+        replyMutation(await store.addLink(input.url, {
+          title: typeof input.title === "string" ? input.title : undefined,
+          note: typeof input.note === "string" ? input.note : undefined,
+          tags: Array.isArray(input.tags) ? input.tags.map(String) : undefined,
+        }, mutation));
+        return;
+      }
+      const recaptureMatch = match(path, /^\/api\/items\/([^/]+)\/recapture$/);
+      if (method === "POST" && recaptureMatch) {
+        replyMutation(await store.recaptureLink(recaptureMatch[1], mutation));
+        return;
+      }
       const itemMatch = match(path, /^\/api\/items\/([^/]+)$/);
       if (method === "GET" && itemMatch) {
         json(response, 200, { item: store.getItem(itemMatch[1]) });
         return;
       }
       if (method === "PATCH" && itemMatch) {
-        mutate(200, () => ({ item: store.updateItem(itemMatch[1], {
+        const patch = {
           title: input.title === undefined ? undefined : String(input.title),
           note: input.note === undefined ? undefined : String(input.note),
           tags: Array.isArray(input.tags) ? input.tags.map(String) : undefined,
-        }) }));
+        };
+        if (input.url === undefined) mutate(200, () => ({ item: store.updateItem(itemMatch[1], patch) }));
+        else {
+          if (input.url !== null && typeof input.url !== "string") throw new HttpError(400, "网址必须是文字或空值。");
+          replyMutation(await store.updateItemWithWebsite(itemMatch[1], { ...patch, url: input.url }, mutation));
+        }
         return;
       }
       const itemFrontMatch = match(path, /^\/api\/items\/([^/]+)\/front$/);

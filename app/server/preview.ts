@@ -1,13 +1,19 @@
-import { existsSync, readFileSync, rmSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
+import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { createCaptureProxy } from "./capture-network.js";
 
 const CHROME_CANDIDATES = [
   "/usr/bin/google-chrome",
   "/usr/bin/chromium",
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
   "/Applications/Chromium.app/Contents/MacOS/Chromium",
+];
+const CHROME_FLAGS = [
+  "--headless=new", "--disable-gpu", "--disable-background-networking", "--hide-scrollbars", "--window-size=1440,900",
 ];
 // HEIC 用 HEVC 编码，sharp 自带的 libheif 不含该解码器，交给系统工具：Linux 用 libheif 的 heif-dec（1.17 及更早叫 heif-convert），macOS 用 sips。
 const HEIC_DECODERS: Array<{ command: string; args: (source: string, destination: string) => string[] }> = [
@@ -202,17 +208,106 @@ export function createHtmlPreview(source: string, destination: string): boolean 
   const result = spawnSync(
     chrome,
     [
-      "--headless=new",
-      "--disable-gpu",
-      "--disable-background-networking",
-      "--hide-scrollbars",
-      "--window-size=1440,900",
+      ...CHROME_FLAGS,
       `--screenshot=${destination}`,
       `file://${source}`,
     ],
     { encoding: "utf8", timeout: 30_000 },
   );
   return result.status === 0 && existsSync(destination);
+}
+
+interface DevToolsMessage {
+  id?: number;
+  method?: string;
+  error?: { message: string };
+  result?: unknown;
+  params?: unknown;
+}
+
+export async function createWebsitePreview(url: URL, address: string, directory: string, destination: string): Promise<{ title: string } | null> {
+  const executable = CHROME_CANDIDATES.find(existsSync);
+  if (!executable) return null;
+  const signal = AbortSignal.timeout(29_000);
+  const proxy = await createCaptureProxy(url, address, signal);
+  const chrome = spawn(executable, [
+    ...CHROME_FLAGS,
+    "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--disable-component-update",
+    "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+    `--proxy-server=http://127.0.0.1:${proxy.port}`,
+    `--user-data-dir=${join(directory, "chrome")}`, "--remote-debugging-pipe", "about:blank",
+  ], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"], signal });
+  const closed = new Promise<void>((resolve) => chrome.once("close", () => resolve()));
+  const messages = (chrome.stdio[4] as Readable).setEncoding("utf8");
+  const commands = chrome.stdio[3] as Writable;
+  const responses = new Map<number, (message: DevToolsMessage) => void>();
+  const documentStatuses = new Map<string, number>();
+  const events = new AbortController();
+  const active = AbortSignal.any([signal, events.signal]);
+  chrome.on("error", (error) => events.abort(error));
+  chrome.on("exit", () => events.abort());
+  messages.on("error", (error) => events.abort(error));
+  commands.on("error", (error) => events.abort(error));
+  let messageBuffer = "";
+  let sequence = 0;
+  messages.on("data", (chunk: string) => {
+    messageBuffer += chunk;
+    let end: number;
+    while ((end = messageBuffer.indexOf("\0")) >= 0) {
+      const message = JSON.parse(messageBuffer.slice(0, end)) as DevToolsMessage;
+      messageBuffer = messageBuffer.slice(end + 1);
+      if (message.id !== undefined) responses.get(message.id)?.(message);
+      if (message.method === "Network.responseReceived") {
+        const event = message.params as { type: string; frameId: string; response: { status: number } };
+        if (event.type === "Document") documentStatuses.set(event.frameId, event.response.status);
+      }
+    }
+  });
+  const send = async <T>(method: string, params: object = {}, sessionId?: string): Promise<T> => {
+    active.throwIfAborted();
+    const id = ++sequence;
+    let onAbort: () => void = () => {};
+    try {
+      const received = new Promise<DevToolsMessage>((resolve, reject) => {
+        responses.set(id, resolve);
+        onAbort = () => reject(active.reason);
+        active.addEventListener("abort", onAbort, { once: true });
+      });
+      commands.write(JSON.stringify({ id, method, params, sessionId }) + "\0");
+      const message = await received;
+      if (message.error) throw new Error(message.error.message);
+      return message.result as T;
+    } finally {
+      responses.delete(id);
+      active.removeEventListener("abort", onAbort);
+    }
+  };
+  try {
+    const { targetId } = await send<{ targetId: string }>("Target.createTarget", { url: "about:blank" });
+    const { sessionId } = await send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
+    await send("Network.enable", {}, sessionId);
+    await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }, sessionId);
+    const page = await send<{ frameId: string; errorText?: string; isDownload?: boolean }>("Page.navigate", { url: url.href }, sessionId);
+    if (page.errorText || page.isDownload) return null;
+    const status = documentStatuses.get(page.frameId);
+    if (status !== undefined && status >= 400) return null;
+    await setTimeout(8_000, undefined, { signal: active });
+    const detail = await send<{ result: { value?: { title: string; url: string } } }>("Runtime.evaluate", {
+      expression: "({ title: document.title, url: location.href })", returnByValue: true,
+    }, sessionId);
+    const value = detail.result.value;
+    const finalStatus = documentStatuses.get(page.frameId);
+    if (!value || !/^https?:/.test(value.url) || finalStatus === undefined || finalStatus >= 400) return null;
+    const { data } = await send<{ data: string }>("Page.captureScreenshot", { format: "png", captureBeyondViewport: false }, sessionId);
+    writeFileSync(destination, Buffer.from(data, "base64"), { mode: 0o600 });
+    return { title: value.title.trim() };
+  } catch {
+    return null;
+  } finally {
+    chrome.kill();
+    await Promise.all([closed, proxy.close()]);
+  }
 }
 
 // destinationBase 不带扩展名；返回实际生成的预览路径（图片是 .webp，HTML 是 .jpg）。

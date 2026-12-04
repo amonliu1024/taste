@@ -3,6 +3,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -11,8 +12,9 @@ import {
 } from "node:fs";
 import { basename, dirname, extname, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { convertToJpeg, createPreview, detectContentCrop, readImageDimensions, type CropBox } from "./preview.js";
+import { convertToJpeg, createPreview, createWebsitePreview, detectContentCrop, readImageDimensions, type CropBox } from "./preview.js";
 import { HttpError } from "./auth.js";
+import { normalizeWebsite, resolveWebsite } from "./capture-network.js";
 import { ensureRuntime, getRuntimePaths, type RuntimePaths } from "./runtime.js";
 
 // 画布尺寸上限：双击还原原始尺寸时，长边上万像素的原图也要能完整落到画布上。
@@ -30,6 +32,8 @@ const CURRENT_SCHEMA = `
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL DEFAULT '',
         note TEXT NOT NULL DEFAULT '',
+        url TEXT,
+        capture_asset_id TEXT,
         state TEXT NOT NULL CHECK (state IN ('active', 'trash')) DEFAULT 'active',
         sort_order INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
@@ -111,6 +115,7 @@ export interface ItemRecord {
   id: string;
   title: string;
   note: string;
+  url: string | null;
   tags: string[];
   state: ItemState;
   coverAssetId: string | null;
@@ -144,6 +149,31 @@ const DEFAULT_FORMS: Array<[string, string]> = [
 interface ImportSource {
   path: string;
   name: string;
+}
+
+interface MutationRequest {
+  key: string | string[] | undefined;
+  client: string;
+  digest: string;
+}
+
+interface MutationResult {
+  status: number;
+  body: unknown;
+}
+
+interface ItemFields {
+  title?: string;
+  note?: string;
+  tags?: string[];
+}
+
+type ItemPatch = ItemFields & { url?: string | null };
+
+class DuplicateAssetError extends Error {
+  constructor(name: string, readonly assetId: string) {
+    super(`重复文件已存在：${name}（文件 ${assetId}）`);
+  }
 }
 
 interface PreparedAsset {
@@ -213,22 +243,21 @@ export class LibraryStore {
     this.db.close();
   }
 
-  executeRequest(key: string | string[] | undefined, client: string, digest: string, action: () => { status: number; body: unknown }): { status: number; body: unknown } {
-    if (key === undefined) return action();
-    if (typeof key !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key)) throw new HttpError(400, "请求编号必须是 UUID。");
+  executeRequest(key: MutationRequest["key"], client: string, digest: string, action: () => MutationResult, atomic = false): MutationResult {
+    if (key === undefined && !atomic) return action();
     this.db.exec("BEGIN IMMEDIATE");
     const effects = { rollback: [] as Array<() => void>, commit: [] as Array<() => void> };
     this.effects = effects;
-    let result: { status: number; body: unknown };
+    let result: MutationResult;
     try {
-      const previous = this.db.prepare("SELECT client, digest, result FROM request_receipts WHERE id = ?").get(key) as DbRow | undefined;
-      if (previous) {
-        if (previous.client !== client || previous.digest !== digest) throw new HttpError(409, "请求编号已用于其他客户端或其他内容，请使用新编号。");
-        result = JSON.parse(String(previous.result)) as { status: number; body: unknown };
-      } else {
+      const previous = this.requestReceipt({ key, client, digest });
+      if (previous) result = previous;
+      else {
         result = action();
-        this.db.prepare("INSERT INTO request_receipts (id, client, digest, result, created_at) VALUES (?, ?, ?, ?, ?)")
-          .run(key, client, digest, JSON.stringify(result), now());
+        if (typeof key === "string") {
+          this.db.prepare("INSERT INTO request_receipts (id, client, digest, result, created_at) VALUES (?, ?, ?, ?, ?)")
+            .run(key, client, digest, JSON.stringify(result), now());
+        }
       }
       this.db.exec("COMMIT");
     } catch (error) {
@@ -245,9 +274,31 @@ export class LibraryStore {
     return result;
   }
 
+  private requestReceipt({ key, client, digest }: MutationRequest): MutationResult | undefined {
+    if (key === undefined) return;
+    if (typeof key !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key)) {
+      throw new HttpError(400, "请求编号必须是 UUID。");
+    }
+    const previous = this.db.prepare("SELECT client, digest, result FROM request_receipts WHERE id = ?").get(key) as DbRow | undefined;
+    if (!previous) return;
+    if (previous.client !== client || previous.digest !== digest) throw new HttpError(409, "请求编号已用于其他客户端或其他内容，请使用新编号。");
+    return JSON.parse(String(previous.result)) as MutationResult;
+  }
+
   private initialize(): void {
     const formsExist = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'forms'").get();
     this.db.exec(CURRENT_SCHEMA);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const columns = this.db.prepare("PRAGMA table_info(items)").all();
+      if (!columns.some((column) => column.name === "url")) this.db.exec("ALTER TABLE items ADD COLUMN url TEXT");
+      if (!columns.some((column) => column.name === "capture_asset_id")) this.db.exec("ALTER TABLE items ADD COLUMN capture_asset_id TEXT");
+      this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_items_active_url ON items(url) WHERE state = 'active' AND url IS NOT NULL");
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
     if (!formsExist) {
       const insert = this.db.prepare("INSERT INTO forms (name, description, position) VALUES (?, ?, ?)");
       DEFAULT_FORMS.forEach(([name, description], index) => insert.run(name, description, index + 1));
@@ -268,9 +319,9 @@ export class LibraryStore {
       SELECT DISTINCT i.* FROM items i
       LEFT JOIN item_tags it ON it.item_id = i.id
       WHERE i.state = ?
-        AND (? = '' OR lower(i.title) LIKE ? OR lower(i.note) LIKE ? OR lower(it.tag_name) LIKE ?)
+        AND (? = '' OR lower(i.title) LIKE ? OR lower(i.note) LIKE ? OR lower(it.tag_name) LIKE ? OR lower(i.url) LIKE ?)
       ORDER BY i.sort_order DESC, i.updated_at DESC
-    `).all(state, needle, `%${needle}%`, `%${needle}%`, `%${needle}%`) as DbRow[];
+    `).all(state, needle, `%${needle}%`, `%${needle}%`, `%${needle}%`, `%${needle}%`) as DbRow[];
     return rows.map((row) => this.hydrateItem(row));
   }
 
@@ -348,12 +399,17 @@ export class LibraryStore {
   }
 
   createItem(title = "", note = "", tags: string[] = []): ItemRecord {
+    return this.insertItem(title, note, tags, null);
+  }
+
+  private insertItem(title: string, note: string, tags: string[], url: string | null): ItemRecord {
     const id = randomUUID();
     const timestamp = now();
     this.db.exec("SAVEPOINT library_write");
     try {
-      this.db.prepare("INSERT INTO items (id, title, note, state, sort_order, created_at, updated_at) VALUES (?, ?, ?, 'active', ?, ?, ?)")
-        .run(id, title.trim() || "未命名内容组", note, this.nextSortOrder(), timestamp, timestamp);
+      if (url) this.assertUniqueUrl(url);
+      this.db.prepare("INSERT INTO items (id, title, note, url, state, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, 'active', ?, ?, ?)")
+        .run(id, title.trim() || "未命名内容组", note, url, this.nextSortOrder(), timestamp, timestamp);
       this.replaceTags(id, tags);
       this.db.exec("RELEASE library_write");
     } catch (error) {
@@ -363,8 +419,18 @@ export class LibraryStore {
     return this.getItem(id);
   }
 
-  updateItem(id: string, patch: { title?: string; note?: string; tags?: string[] }): ItemRecord {
-    this.getItem(id);
+  async updateItemWithWebsite(id: string, patch: ItemPatch, request: MutationRequest): Promise<MutationResult> {
+    const receipt = this.requestReceipt(request);
+    if (receipt) return receipt;
+    const url = patch.url?.trim() ? normalizeWebsite(patch.url) : null;
+    if (url) await resolveWebsite(new URL(url));
+    return this.executeRequest(request.key, request.client, request.digest, () => ({
+      status: 200, body: { item: this.updateItem(id, { ...patch, url }) },
+    }));
+  }
+
+  updateItem(id: string, patch: ItemPatch): ItemRecord {
+    const item = this.getItem(id);
     const timestamp = now();
     this.db.exec("SAVEPOINT library_write");
     try {
@@ -375,6 +441,11 @@ export class LibraryStore {
         this.db.prepare("UPDATE items SET note = ?, updated_at = ? WHERE id = ?").run(patch.note, timestamp, id);
       }
       if (patch.tags !== undefined) this.replaceTags(id, patch.tags);
+      if (patch.url !== undefined) {
+        const url = patch.url?.trim() ? normalizeWebsite(patch.url) : null;
+        if (url && item.state === "active") this.assertUniqueUrl(url, id);
+        this.db.prepare("UPDATE items SET url = ? WHERE id = ?").run(url, id);
+      }
       this.db.prepare("UPDATE items SET updated_at = ? WHERE id = ?").run(timestamp, id);
       this.db.exec("RELEASE library_write");
     } catch (error) {
@@ -382,6 +453,88 @@ export class LibraryStore {
       throw error;
     }
     return this.getItem(id);
+  }
+
+  async addLink(input: string, fields: ItemFields, request: MutationRequest): Promise<MutationResult> {
+    const receipt = this.requestReceipt(request);
+    if (receipt) return receipt;
+    const url = normalizeWebsite(input);
+    this.assertUniqueUrl(url);
+    return this.captureLink(url, request, 201, (source, pageTitle, hostname) => {
+      const item = this.insertItem(fields.title?.trim() || pageTitle || hostname, fields.note ?? "", fields.tags ?? [], url);
+      return this.applyCapture(item, source);
+    });
+  }
+
+  async recaptureLink(id: string, request: MutationRequest): Promise<MutationResult> {
+    const receipt = this.requestReceipt(request);
+    if (receipt) return receipt;
+    const item = this.getItem(id);
+    if (!item.url || item.state !== "active") throw new HttpError(400, "只能重新截图活跃的网站收藏。");
+    return this.captureLink(item.url, request, 200, (source) => {
+      const current = this.getItem(id);
+      if (current.state !== "active" || current.url !== item.url) {
+        throw new HttpError(409, "截图期间网址或内容组状态有变化，请重新截图。");
+      }
+      return this.applyCapture(current, source);
+    });
+  }
+
+  private async captureLink(url: string, request: MutationRequest, status: number,
+    apply: (source: ImportSource | null, title: string, hostname: string) => unknown): Promise<MutationResult> {
+    const target = new URL(url);
+    const address = await resolveWebsite(target);
+    const directory = mkdtempSync(join(this.paths.incoming, "capture-"));
+    const name = cleanName(`${target.hostname}-首屏.png`);
+    const path = join(directory, name);
+    try {
+      const capture = address ? await createWebsitePreview(target, address, directory, path) : null;
+      return this.executeRequest(request.key, request.client, request.digest, () => ({
+        status, body: apply(capture ? { path, name } : null, capture?.title ?? "", target.hostname),
+      }), true);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+
+  private applyCapture(item: ItemRecord, source: ImportSource | null): { item: ItemRecord; warning?: string } {
+    if (!source) return { item, warning: "网站截图失败，可稍后重新截图或手动添加截图。" };
+    const previousId = this.db.prepare("SELECT capture_asset_id FROM items WHERE id = ?").get(item.id)?.capture_asset_id;
+    const previous = item.assets.find((asset) => asset.id === previousId);
+    let capture: AssetRecord;
+    let importedNew = false;
+    try {
+      const imported = this.importSources([source], { itemId: item.id });
+      const added = imported.assets.find((asset) => !item.assets.some((existing) => existing.id === asset.id));
+      if (!added) throw new Error("截图导入后找不到素材。");
+      capture = added;
+      importedNew = true;
+    } catch (error) {
+      if (!(error instanceof DuplicateAssetError)) throw error;
+      const duplicate = this.getAsset(error.assetId);
+      if (duplicate.itemId !== item.id && !(duplicate.state === "trash" && duplicate.previousItemId === item.id)) {
+        return { item, warning: `网站截图与库中的素材相同，未保存第二份（素材 ${duplicate.id}）。` };
+      }
+      capture = duplicate.state === "trash" ? this.restoreAsset(duplicate.id) : duplicate;
+    }
+    if (previous && previous.id !== capture.id) {
+      if (importedNew) {
+        const dimensions = capture.width && capture.height ? { width: capture.width, height: capture.height } : null;
+        this.updateLayout(capture.id, {
+          x: previous.x, y: previous.y, width: previous.canvasWidth,
+          height: canvasHeightFor(previous.canvasWidth, capture.crop ?? dimensions),
+        });
+      }
+      this.trashAsset(previous.id);
+    }
+    this.db.prepare("UPDATE items SET capture_asset_id = ?, updated_at = ? WHERE id = ?").run(capture.id, now(), item.id);
+    return { item: this.getItem(item.id) };
+  }
+
+  private assertUniqueUrl(url: string, except = ""): void {
+    const existing = this.db.prepare("SELECT id, title FROM items WHERE url = ? AND state = 'active' AND id != ?")
+      .get(url, except);
+    if (existing) throw new HttpError(409, `网址已收录在「${existing.title}」（内容组 ${existing.id}）。`);
   }
 
   bringItemToFront(id: string): ItemRecord[] {
@@ -572,7 +725,8 @@ export class LibraryStore {
   }
 
   restoreItem(id: string): ItemRecord {
-    this.getItem(id);
+    const item = this.getItem(id);
+    if (item.url) this.assertUniqueUrl(item.url, id);
     this.db.prepare("UPDATE items SET state = 'active', updated_at = ? WHERE id = ?").run(now(), id);
     return this.getItem(id);
   }
@@ -705,8 +859,8 @@ export class LibraryStore {
       for (const asset of prepared) {
         if (hashes.has(asset.sha256)) throw new Error(`本次导入包含重复文件：${asset.source.name}`);
         hashes.add(asset.sha256);
-        const duplicate = this.db.prepare("SELECT id, item_id FROM assets WHERE sha256 = ?").get(asset.sha256) as DbRow | undefined;
-        if (duplicate) throw new Error(`重复文件已存在：${asset.source.name}（文件 ${duplicate.id}）`);
+        const duplicate = this.db.prepare("SELECT id FROM assets WHERE sha256 = ?").get(asset.sha256);
+        if (duplicate) throw new DuplicateAssetError(asset.source.name, String(duplicate.id));
       }
     } catch (error) {
       for (const asset of prepared) {
@@ -820,12 +974,14 @@ export class LibraryStore {
     const id = String(row.id);
     const tags = (this.db.prepare("SELECT tag_name FROM item_tags WHERE item_id = ? ORDER BY tag_name COLLATE NOCASE").all(id) as DbRow[])
       .map((tag) => String(tag.tag_name));
-    const assets = (this.db.prepare("SELECT * FROM assets WHERE item_id = ? AND state = 'active' ORDER BY created_at").all(id) as DbRow[])
+    const assets = (this.db.prepare("SELECT * FROM assets WHERE item_id = ? AND state = 'active' ORDER BY id IS NOT ?, created_at")
+      .all(id, typeof row.capture_asset_id === "string" ? row.capture_asset_id : null) as DbRow[])
       .map((asset) => this.hydrateAsset(asset));
     return {
       id,
       title: String(row.title || "未命名内容组"),
       note: String(row.note),
+      url: row.url == null ? null : String(row.url),
       tags,
       state: String(row.state) as ItemState,
       coverAssetId: assets[0]?.id ?? null,
@@ -883,7 +1039,7 @@ export class LibraryStore {
 
   private removeEmptyItem(id: string): void {
     const count = this.db.prepare("SELECT count(*) AS count FROM assets WHERE item_id = ? AND state = 'active'").get(id) as DbRow;
-    if (Number(count.count) === 0) this.db.prepare("DELETE FROM items WHERE id = ?").run(id);
+    if (Number(count.count) === 0) this.db.prepare("DELETE FROM items WHERE id = ? AND url IS NULL").run(id);
   }
 
 }

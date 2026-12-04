@@ -117,7 +117,9 @@ function help(): never {
   taste list | search <query> | show <item-id> | tags
   taste create [--title <text>] [--note <text>] [--tag <tag>...]
   taste import <paths...> [--copy] [--title <text>] [--note <text>] [--tag <tag>...]
-  taste update <item-id> [--title <text>] [--note <text>] [--tags <a,b>]
+  taste link add <url> [--title <text>] [--note <text>] [--tag <tag>...]
+  taste link recapture <item-id>
+  taste update <item-id> [--title <text>] [--note <text>] [--tags <a,b>] [--url <url|空字符串>]
   taste asset add <item-id> <paths...> [--copy]
   taste asset move <asset-id> <item-id|staged>
   taste asset rename <asset-id> <name>
@@ -183,10 +185,26 @@ async function run(command: string, args: string[]): Promise<void> {
       title: value(args, "--title"), note: value(args, "--note") ?? "", tags: values(args, "--tag"),
     }));
   }
+  if (command === "link") {
+    const [action, target, ...flags] = args;
+    if (action === "add" && target && !target.startsWith("--")) {
+      return output(await request("/api/links", { method: "POST", body: JSON.stringify({
+        url: target, title: value(flags, "--title"), note: value(flags, "--note"), tags: values(flags, "--tag"),
+      }) }));
+    }
+    if (action === "recapture" && target && !target.startsWith("--")) {
+      return output(await request(`/api/items/${encodeURIComponent(target)}/recapture`, { method: "POST", body: "{}" }));
+    }
+    throw new Error("用法：taste link add <url> 或 taste link recapture <内容组 ID>。");
+  }
   if (command === "update") {
     const id = args[0];
+    const url = value(args, "--url");
+    if (args.includes("--url") && (url === undefined || url.startsWith("--"))) {
+      throw new Error("--url 需要网址，传入空字符串可清空。");
+    }
     return output(await request(`/api/items/${id}`, { method: "PATCH", body: JSON.stringify({
-      title: value(args, "--title"), note: value(args, "--note"), tags: value(args, "--tags")?.split(",").map((tag) => tag.trim()).filter(Boolean),
+      title: value(args, "--title"), note: value(args, "--note"), tags: value(args, "--tags")?.split(",").map((tag) => tag.trim()).filter(Boolean), url,
     }) }));
   }
   if (command === "layout") return output(await request(`/api/assets/${args[0]}`, { method: "PATCH", body: JSON.stringify({
