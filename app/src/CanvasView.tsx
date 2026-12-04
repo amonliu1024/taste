@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { api } from "./api";
 import ConfirmPopover from "./ConfirmPopover";
-import { AddMaterialIcon, AddStagedIcon, ArrowIcon, CloseIcon, EmptyStagedIcon, ExportIcon, FitIcon, HtmlIcon, MoveIcon, TrashIcon, TrayIcon } from "./Icons";
+import { AddMaterialIcon, AddStagedIcon, ArrowIcon, CloseIcon, EmptyStagedIcon, ExportIcon, FitIcon, HtmlIcon, MoveIcon, RecaptureIcon, TrashIcon, TrayIcon } from "./Icons";
 import { CroppedImage, displaySize } from "./media";
 import SelectMenu from "./SelectMenu";
 import type { AssetRecord, ItemRecord } from "./types";
@@ -1020,17 +1020,21 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
             onKeyDown={(event) => {
               if (event.key === "Enter") { event.preventDefault(); void saveWebsite(); }
             }} />
-          {(websiteChanged || item.url) && (
+          {websiteChanged && (
             <div className="website-actions">
-              {websiteChanged && <button type="button" disabled={websiteAction !== null} onClick={() => void saveWebsite()}>
+              <button type="button" disabled={websiteAction !== null} onClick={() => void saveWebsite()}>
                 {websiteAction === "save" ? "保存中…" : "保存网址"}
-              </button>}
-              {item.url && <button type="button" disabled={websiteChanged || websiteAction !== null} onClick={() => void recaptureWebsite()}>
-                {websiteAction === "capture" ? "正在截图…" : "重新截图"}
-              </button>}
+              </button>
             </div>
           )}
           <div className="material-actions">
+          {item.url && (
+            <button className={`material-icon-button ${websiteAction === "capture" ? "is-busy" : ""}`} type="button"
+              disabled={websiteChanged || websiteAction !== null}
+              title={websiteAction === "capture" ? "正在截图…" : "重新截图"}
+              aria-label={websiteAction === "capture" ? "正在截图" : "重新截取网站首屏"}
+              onClick={() => void recaptureWebsite()}><RecaptureIcon /></button>
+          )}
           <button className="material-icon-button" disabled={adding} title="添加素材副本" aria-label="添加素材副本" onClick={() => fileInputRef.current?.click()}><AddMaterialIcon /></button>
           <input ref={fileInputRef} className="visually-hidden" tabIndex={-1} type="file" accept="image/*,.html,.htm" multiple onChange={(event) => { const files = [...(event.target.files ?? [])]; event.target.value = ""; void addFiles(files); }} />
           <button className={`material-icon-button ${stagedOpen ? "is-active" : ""}`} title="添加暂存区素材" aria-label="添加暂存区素材" onClick={() => {

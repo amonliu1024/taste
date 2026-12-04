@@ -15,6 +15,7 @@ export {
   Maximize as FitIcon,
   Plus as PlusIcon,
   RotateCcw as RestoreIcon,
+  RefreshCw as RecaptureIcon,
   Search as SearchIcon,
   Trash2 as TrashIcon,
   X as CloseIcon,

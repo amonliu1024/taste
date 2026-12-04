@@ -330,6 +330,8 @@ input:focus-visible, textarea:focus-visible { border-color: var(--focus); box-sh
 .material-icon-button:hover, .material-icon-button.is-active { color: var(--text); background: rgba(27, 27, 26, 0.05); }
 .material-icon-button.danger-icon, .material-icon-button.danger-icon:hover { color: var(--danger); }
 .material-icon-button svg { width: 20px; height: 20px; }
+.material-icon-button.is-busy svg { animation: spin 900ms linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 .material-feedback { min-height: 20px; padding-top: var(--space-1); color: var(--muted); font-size: 10px; }
 .staged-picker { height: 248px; margin-top: var(--space-2); border: 1px solid var(--line); background: #fcfcfb; overflow: hidden; }
 .staged-picker-head { height: 40px; display: flex; align-items: center; justify-content: space-between; padding: 0 var(--space-3); border-bottom: 1px solid var(--line); font-size: 12px; }
@@ -386,4 +388,5 @@ input:focus-visible, textarea:focus-visible { border-color: var(--focus); box-sh
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; }
   .skeleton-card { animation: none; background: #f2f2ef; }
+  .material-icon-button.is-busy svg { animation: none; }
 }

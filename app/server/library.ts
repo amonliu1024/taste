@@ -507,7 +507,8 @@ export class LibraryStore {
       const imported = this.importSources([source], { itemId: item.id });
       const added = imported.assets.find((asset) => !item.assets.some((existing) => existing.id === asset.id));
       if (!added) throw new Error("截图导入后找不到素材。");
-      capture = added;
+      // 网页四周的留白是设计的一部分，网站截图保持完整首屏；自动去边只服务手动截图。
+      capture = this.setAssetCrop(added.id, false);
       importedNew = true;
     } catch (error) {
       if (!(error instanceof DuplicateAssetError)) throw error;
@@ -516,6 +517,9 @@ export class LibraryStore {
         return { item, warning: `网站截图与库中的素材相同，未保存第二份（素材 ${duplicate.id}）。` };
       }
       capture = duplicate.state === "trash" ? this.restoreAsset(duplicate.id) : duplicate;
+    }
+    if (previous && previous.id === capture.id) {
+      return { item: this.getItem(item.id), warning: "新截图与当前首屏截图完全相同，未作改动。" };
     }
     if (previous && previous.id !== capture.id) {
       if (importedNew) {

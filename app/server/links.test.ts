@@ -147,6 +147,8 @@ test("Chrome captures a public destination through the proxy, and recapture repl
   assert.equal(recovered.warning, undefined);
   const [oldCapture] = recovered.item.assets;
   assert.deepEqual([oldCapture.kind, oldCapture.width, oldCapture.height, oldCapture.hasPreview], ["image", 1440, 900, true]);
+  // 页面四周是纯色留白，网站截图仍保持完整首屏，不做自动去边。
+  assert.equal(oldCapture.crop, null);
   const manual = await write("/api/import/uploads", { itemId: failed.item.id, files: [{ name: "manual.png", data: PIXEL }] });
   const manualId = manual.item.assets.find(({ name }) => name === "manual.png")?.id;
   assert.ok(manualId);
@@ -165,6 +167,12 @@ test("Chrome captures a public destination through the proxy, and recapture repl
   assert.equal(screenshotRequests, 3);
   assert.equal(server.store.restoreAsset(oldCapture.id).itemId, failed.item.id);
   assert.equal(server.store.getItem(failed.item.id).coverAssetId, newCapture.id);
+  assert.equal(newCapture.crop, null);
+
+  const unchanged = await write(recapture, {});
+  assert.match(unchanged.warning ?? "", /完全相同/);
+  assert.equal(unchanged.item.coverAssetId, newCapture.id);
+  assert.deepEqual(server.store.listTrash().assets, []);
 
   color = "teal";
   const titled = await write("/api/links", { url: "http://capture.example/design?second" });
