@@ -161,6 +161,8 @@ input:focus-visible, textarea:focus-visible { border-color: var(--focus); box-sh
   opacity: 0;
   transform: translateY(var(--space-1));
   transition: opacity 160ms ease, transform 160ms ease;
+  /* 标签与域名只用于展示，点击要落到卡片本身，整条标签行都能打开内容组。 */
+  pointer-events: none;
 }
 .library-card:hover .card-caption, .library-card:focus-within .card-caption { opacity: 1; transform: translateY(0); }
 .library-card.suppress-hover .card-caption { opacity: 0; transform: translateY(var(--space-1)); }
