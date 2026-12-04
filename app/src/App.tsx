@@ -35,7 +35,8 @@ export default function App() {
   const [query, setQuery] = useState("");
   const [form, setForm] = useState<string | null>(null);
   const [websitesOnly, setWebsitesOnly] = useState(false);
-  const visibleItems = useMemo(() => items.filter((item) => (!form || item.tags.includes(form)) && (!websitesOnly || item.url)), [items, form, websitesOnly]);
+  // 网站是独立视图：素材墙只放图片与 HTML，网站视图只放网站，搜索结果也按当前视图划分。
+  const visibleItems = useMemo(() => items.filter((item) => websitesOnly ? Boolean(item.url) : !item.url && (!form || item.tags.includes(form))), [items, form, websitesOnly]);
   const [selected, setSelected] = useState<ItemRecord | null>(null);
   const [drawer, setDrawer] = useState<Drawer>(null);
   const [importOpen, setImportOpen] = useState(false);
@@ -383,7 +384,7 @@ export default function App() {
           <a className="wordmark" href="/" aria-label="Taste 首页"><img src="/taste-mark.svg?v=2" alt="" /></a>
           <div className="search-wrap">
             <SearchIcon />
-            <input id="library-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索标题、备注、标签或网址" autoComplete="off" />
+            <input id="library-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={websitesOnly ? "搜索网站标题、备注或网址" : "搜索标题、备注或标签"} autoComplete="off" />
             {query && <button className="clear-search" onClick={() => setQuery("")} aria-label="清空搜索"><CloseIcon /></button>}
           </div>
           <div className="top-actions">
@@ -394,7 +395,7 @@ export default function App() {
         </header>
 
         <main className="library-main">
-          {!libraryLoading && <FormIndex items={items} forms={forms ?? []} active={form} onSelect={setForm} websitesOnly={websitesOnly} onToggleWebsites={() => setWebsitesOnly(!websitesOnly)} />}
+          {!libraryLoading && <FormIndex items={items} forms={forms ?? []} active={form} onSelect={(next) => { setWebsitesOnly(false); setForm(next); }} websitesOnly={websitesOnly} onToggleWebsites={() => { setForm(null); setWebsitesOnly(!websitesOnly); }} />}
           {libraryLoading ? (
             <LibrarySkeleton />
           ) : visibleItems.length === 0 ? (
@@ -441,7 +442,8 @@ export default function App() {
 }
 
 // 瀑布流上方的一行文字目录：形态清单由服务端维护（taste form add/remove），
-// 计数基于当前搜索结果在本地计算，只列出有内容的形态，与搜索叠加生效。
+// 计数基于当前搜索结果在本地计算，只列出有内容的形态，与搜索叠加生效；「全部」常驻，搜索只命中网站时显示 0。
+// 形态只统计素材墙（不含网站）；最右侧「网站」是独立视图，进入后左侧只保留「全部」作为返回入口。
 function FormIndex({ items, forms, active, onSelect, websitesOnly, onToggleWebsites }: {
   items: ItemRecord[];
   forms: FormRecord[];
@@ -450,17 +452,19 @@ function FormIndex({ items, forms, active, onSelect, websitesOnly, onToggleWebsi
   websitesOnly: boolean;
   onToggleWebsites: () => void;
 }) {
-  const counts = forms.map((entry) => ({ name: entry.name, count: items.filter((item) => item.tags.includes(entry.name)).length })).filter((entry) => entry.count > 0);
-  const entries = counts.length > 0 ? [{ name: null, label: "全部", count: items.length }, ...counts.map((entry) => ({ ...entry, label: entry.name }))] : [];
-  const websiteCount = items.filter((item) => item.url).length;
+  const wallItems = items.filter((item) => !item.url);
+  const counts = forms.map((entry) => ({ name: entry.name, count: wallItems.filter((item) => item.tags.includes(entry.name)).length })).filter((entry) => entry.count > 0);
+  const all = { name: null, label: "全部", count: wallItems.length };
+  const entries = websitesOnly ? [all] : [all, ...counts.map((entry) => ({ ...entry, label: entry.name }))];
+  const websiteCount = items.length - wallItems.length;
   return (
     <nav className="form-index" aria-label="按形态浏览">
       {entries.map((entry) => (
         <button
           key={entry.label}
-          className={active === entry.name ? "is-active" : ""}
-          aria-pressed={active === entry.name}
-          onClick={() => onSelect(active === entry.name ? null : entry.name)}
+          className={!websitesOnly && active === entry.name ? "is-active" : ""}
+          aria-pressed={!websitesOnly && active === entry.name}
+          onClick={() => onSelect(websitesOnly || active === entry.name ? null : entry.name)}
         >
           <span>{entry.label}</span><sup>{entry.count}</sup>
         </button>
