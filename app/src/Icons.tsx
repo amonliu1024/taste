@@ -1,5 +1,6 @@
 export {
   ArrowLeft as ArrowIcon,
+  ArrowUpRight as WebsiteIcon,
   CodeXml as HtmlIcon,
   Check as CheckIcon,
   ChevronDown as ChevronDownIcon,

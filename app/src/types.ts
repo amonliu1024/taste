@@ -30,12 +30,18 @@ export interface ItemRecord {
   id: string;
   title: string;
   note: string;
+  url: string | null;
   tags: string[];
   state: "active" | "trash";
   coverAssetId: string | null;
   assets: AssetRecord[];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface WebsiteResult {
+  item: ItemRecord;
+  warning?: string;
 }
 
 export interface FormRecord {

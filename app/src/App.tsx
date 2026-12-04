@@ -2,10 +2,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { api } from "./api";
 import CanvasView from "./CanvasView";
 import ConfirmPopover from "./ConfirmPopover";
-import { CloseIcon, EmptyItemIcon, FrontIcon, HtmlIcon, MoveIcon, PlusIcon, RestoreIcon, SearchIcon, TrashIcon, TrayIcon } from "./Icons";
+import { CloseIcon, EmptyItemIcon, FrontIcon, HtmlIcon, MoveIcon, PlusIcon, RestoreIcon, SearchIcon, TrashIcon, TrayIcon, WebsiteIcon } from "./Icons";
 import { CroppedImage, displaySize } from "./media";
 import SelectMenu from "./SelectMenu";
-import type { AssetRecord, FormRecord, ItemRecord, TrashRecord } from "./types";
+import type { AssetRecord, FormRecord, ItemRecord, TrashRecord, WebsiteResult } from "./types";
 
 type Drawer = "staging" | "trash" | null;
 
@@ -34,7 +34,8 @@ export default function App() {
   const [forms, setForms] = useState<FormRecord[] | null>(null);
   const [query, setQuery] = useState("");
   const [form, setForm] = useState<string | null>(null);
-  const visibleItems = useMemo(() => (form ? items.filter((item) => item.tags.includes(form)) : items), [items, form]);
+  const [websitesOnly, setWebsitesOnly] = useState(false);
+  const visibleItems = useMemo(() => items.filter((item) => (!form || item.tags.includes(form)) && (!websitesOnly || item.url)), [items, form, websitesOnly]);
   const [selected, setSelected] = useState<ItemRecord | null>(null);
   const [drawer, setDrawer] = useState<Drawer>(null);
   const [importOpen, setImportOpen] = useState(false);
@@ -119,7 +120,7 @@ export default function App() {
 
   useEffect(() => {
     function keyboard(event: KeyboardEvent) {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.defaultPrevented) {
         if (importOpen) setImportOpen(false);
         else if (drawer) setDrawer(null);
       }
@@ -305,7 +306,7 @@ export default function App() {
   }, [cancelCardAnimations, finishGroupPress]);
 
   function beginGroupPress(event: ReactPointerEvent<HTMLElement>, itemId: string) {
-    if (query || form || event.button !== 0 || (event.target as HTMLElement).closest(".card-order-actions")) return;
+    if (query || form || websitesOnly || event.button !== 0 || (event.target as HTMLElement).closest(".card-order-actions")) return;
     // Keep the order stable from pointer-down through the drag's optimistic update.
     loadGenerationRef.current += 1;
     const masonryEl = document.querySelector<HTMLElement>(".masonry");
@@ -382,7 +383,7 @@ export default function App() {
           <a className="wordmark" href="/" aria-label="Taste 首页"><img src="/taste-mark.svg?v=2" alt="" /></a>
           <div className="search-wrap">
             <SearchIcon />
-            <input id="library-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索标题、备注或标签" autoComplete="off" />
+            <input id="library-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索标题、备注、标签或网址" autoComplete="off" />
             {query && <button className="clear-search" onClick={() => setQuery("")} aria-label="清空搜索"><CloseIcon /></button>}
           </div>
           <div className="top-actions">
@@ -393,13 +394,13 @@ export default function App() {
         </header>
 
         <main className="library-main">
-          {!libraryLoading && <FormIndex items={items} forms={forms ?? []} active={form} onSelect={setForm} />}
+          {!libraryLoading && <FormIndex items={items} forms={forms ?? []} active={form} onSelect={setForm} websitesOnly={websitesOnly} onToggleWebsites={() => setWebsitesOnly(!websitesOnly)} />}
           {libraryLoading ? (
             <LibrarySkeleton />
           ) : visibleItems.length === 0 ? (
             <div className="quiet-state">
-              <span>{query || form ? "没有匹配的内容" : "内容库还是空的"}</span>
-              {!query && !form && <button onClick={() => setImportOpen(true)}>新建第一个内容组</button>}
+              <span>{query || form || websitesOnly ? "没有匹配的内容" : "内容库还是空的"}</span>
+              {!query && !form && !websitesOnly && <button onClick={() => setImportOpen(true)}>新建第一个内容组</button>}
             </div>
           ) : (
             <MasonryWall
@@ -416,7 +417,12 @@ export default function App() {
         </main>
 
         {!selected && drawer && <LibraryDrawer kind={drawer} items={items} onClose={() => setDrawer(null)} onChanged={refreshItems} onOpen={setSelected} onError={showError} />}
-        {!selected && importOpen && <ImportDialog onClose={() => setImportOpen(false)} onImported={(item) => { setImportOpen(false); refreshItems(); enterDetail(item); }} onError={showError} />}
+        {!selected && importOpen && <ImportDialog onClose={() => setImportOpen(false)} onImported={({ item, warning }) => {
+          setImportOpen(false);
+          refreshItems();
+          enterDetail(item);
+          if (warning) showError(`已保存网址。${warning}`);
+        }} onError={showError} />}
       </div>
       {selected && (
         <CanvasView
@@ -436,10 +442,17 @@ export default function App() {
 
 // 瀑布流上方的一行文字目录：形态清单由服务端维护（taste form add/remove），
 // 计数基于当前搜索结果在本地计算，只列出有内容的形态，与搜索叠加生效。
-function FormIndex({ items, forms, active, onSelect }: { items: ItemRecord[]; forms: FormRecord[]; active: string | null; onSelect: (form: string | null) => void }) {
+function FormIndex({ items, forms, active, onSelect, websitesOnly, onToggleWebsites }: {
+  items: ItemRecord[];
+  forms: FormRecord[];
+  active: string | null;
+  onSelect: (form: string | null) => void;
+  websitesOnly: boolean;
+  onToggleWebsites: () => void;
+}) {
   const counts = forms.map((entry) => ({ name: entry.name, count: items.filter((item) => item.tags.includes(entry.name)).length })).filter((entry) => entry.count > 0);
-  if (counts.length === 0) return null;
-  const entries = [{ name: null as string | null, label: "全部", count: items.length }, ...counts.map((entry) => ({ ...entry, label: entry.name }))];
+  const entries = counts.length > 0 ? [{ name: null, label: "全部", count: items.length }, ...counts.map((entry) => ({ ...entry, label: entry.name }))] : [];
+  const websiteCount = items.filter((item) => item.url).length;
   return (
     <nav className="form-index" aria-label="按形态浏览">
       {entries.map((entry) => (
@@ -452,6 +465,11 @@ function FormIndex({ items, forms, active, onSelect }: { items: ItemRecord[]; fo
           <span>{entry.label}</span><sup>{entry.count}</sup>
         </button>
       ))}
+      <div className="website-filter">
+        <button className={websitesOnly ? "is-active" : ""} type="button" aria-pressed={websitesOnly} onClick={onToggleWebsites}>
+          <span>网站</span><sup>{websiteCount}</sup>
+        </button>
+      </div>
     </nav>
   );
 }
@@ -557,6 +575,7 @@ function LibraryCard({ item, style, isDragging, dragPosition, onOpen, onFront, o
   register: (element: HTMLElement | null) => void;
 }) {
   const cover = item.assets[0];
+  const domain = item.url ? new URL(item.url).hostname : null;
   const [suppressHover, setSuppressHover] = useState(false);
   const cardStyle = isDragging && dragPosition
     ? { top: dragPosition.top, left: dragPosition.left }
@@ -565,7 +584,7 @@ function LibraryCard({ item, style, isDragging, dragPosition, onOpen, onFront, o
     <article ref={register} style={cardStyle} data-library-item-id={item.id} className={`library-card ${cover ? "" : "is-empty"} ${isDragging ? "is-dragging" : ""} ${suppressHover ? "suppress-hover" : ""}`} onPointerDown={onPress} onPointerLeave={() => setSuppressHover(false)} onDragStart={(event) => event.preventDefault()}>
       <button className="library-card-open" onClick={onOpen} aria-label={item.title}>
         {!cover ? (
-          <span className="empty-card"><PlusIcon /><span>{item.title}</span></span>
+          <span className="empty-card"><PlusIcon />{!item.url && <span>{item.title}</span>}</span>
         ) : cover.kind === "html" && !cover.hasPreview
           ? <span className="html-placeholder">HTML</span>
           : <CroppedImage asset={cover} fit="block" src={cover.previewUrl} alt="" loading="lazy" draggable={false} />}
@@ -575,7 +594,7 @@ function LibraryCard({ item, style, isDragging, dragPosition, onOpen, onFront, o
       </span>
       {cover?.kind === "html" && cover.htmlUrl && (
         <a
-          className="html-badge"
+          className={item.url ? "html-badge beside-website" : "html-badge"}
           href={cover.htmlUrl}
           target="_blank"
           rel="noreferrer"
@@ -586,8 +605,21 @@ function LibraryCard({ item, style, isDragging, dragPosition, onOpen, onFront, o
           onClick={(event) => event.stopPropagation()}
         ><HtmlIcon /></a>
       )}
-      {(item.tags.length > 0 || item.note) && (
+      {item.url && (
+        <a
+          className="website-badge"
+          href={item.url}
+          target="_blank"
+          rel="noreferrer"
+          draggable={false}
+          aria-label={`在新标签页打开原站 ${domain}`}
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => event.stopPropagation()}
+        ><WebsiteIcon /></a>
+      )}
+      {(domain || item.tags.length > 0) && (
         <span className="card-caption">
+          {domain && <span className="card-domain" title={domain}>{domain}</span>}
           {item.tags.slice(0, 3).map((tag) => <span key={tag}>{tag}</span>)}
         </span>
       )}
@@ -595,43 +627,53 @@ function LibraryCard({ item, style, isDragging, dragPosition, onOpen, onFront, o
   );
 }
 
-function ImportDialog({ onClose, onImported, onError }: { onClose: () => void; onImported: (item: ItemRecord) => void; onError: (message: string) => void }) {
+function ImportDialog({ onClose, onImported, onError }: { onClose: () => void; onImported: (result: WebsiteResult) => void; onError: (message: string) => void }) {
   const [files, setFiles] = useState<File[]>([]);
+  const [url, setUrl] = useState("");
   const [title, setTitle] = useState("");
   const [note, setNote] = useState("");
   const [tags, setTags] = useState("");
   const [busy, setBusy] = useState(false);
+  const isWebsite = Boolean(url.trim());
 
   async function submit() {
     setBusy(true);
     try {
       const parsedTags = tags.split(",").map((tag) => tag.trim()).filter(Boolean);
-      const item = files.length > 0 ? await api.upload(files, title, note, parsedTags) : await api.createItem(title, note, parsedTags);
-      onImported(item);
+      if (isWebsite) onImported(await api.addLink(url, title, note, parsedTags));
+      else {
+        const item = files.length > 0 ? await api.upload(files, title, note, parsedTags) : await api.createItem(title, note, parsedTags);
+        onImported({ item });
+      }
     } catch (error) {
-      onError(error instanceof Error ? error.message : "上传失败。 ");
+      onError(error instanceof Error ? error.message : "创建失败。");
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <section className="import-dialog" role="dialog" aria-modal="true" aria-labelledby="import-title">
-        <div className="dialog-head"><h2 id="import-title">新建内容组</h2><button className="icon-button" onClick={onClose} aria-label="关闭新建内容组"><CloseIcon /></button></div>
-        <label className="drop-area">
+    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => !busy && event.target === event.currentTarget && onClose()}>
+      <section className="import-dialog" role="dialog" aria-modal="true" aria-labelledby="import-title"
+        onKeyDown={(event) => { if (busy && event.key === "Escape") event.preventDefault(); }}>
+        <div className="dialog-head"><h2 id="import-title">新建内容组</h2><button className="icon-button" disabled={busy} onClick={onClose} aria-label="关闭新建内容组"><CloseIcon /></button></div>
+        {!isWebsite && <label className="drop-area">
           <PlusIcon />
           <strong>{files.length ? `${files.length} 个素材` : "添加图片或单体 HTML（可选）"}</strong>
           <span>可以先建立内容组，素材稍后再加</span>
-          <input type="file" accept="image/*,.html,.htm" multiple onChange={(event) => setFiles([...(event.target.files ?? [])])} />
-        </label>
+          <input type="file" disabled={busy} accept="image/*,.html,.htm" multiple onChange={(event) => setFiles([...(event.target.files ?? [])])} />
+        </label>}
+        {files.length === 0 && <>
+          <label className="field-label" htmlFor="import-url">网址</label>
+          <input id="import-url" type="url" value={url} disabled={busy} autoComplete="off" onChange={(event) => setUrl(event.target.value)} placeholder="粘贴网址以收藏网站" />
+        </>}
         <label className="field-label" htmlFor="import-group-title">标题</label>
-        <input id="import-group-title" value={title} onChange={(event) => setTitle(event.target.value)} placeholder="未填写时使用首个素材名称" />
+        <input id="import-group-title" value={title} disabled={busy} onChange={(event) => setTitle(event.target.value)} placeholder={isWebsite ? "未填写时使用网页标题" : "未填写时使用首个素材名称"} />
         <label className="field-label" htmlFor="import-note">备注</label>
-        <textarea id="import-note" value={note} onChange={(event) => setNote(event.target.value)} placeholder="可稍后补充" />
+        <textarea id="import-note" value={note} disabled={busy} onChange={(event) => setNote(event.target.value)} placeholder="可稍后补充" />
         <label className="field-label" htmlFor="import-tags">标签</label>
-        <input id="import-tags" value={tags} onChange={(event) => setTags(event.target.value)} placeholder="多个标签用逗号分隔" />
-        <button className="primary-button" disabled={busy} onClick={submit}>{busy ? "正在创建…" : "创建内容组"}</button>
+        <input id="import-tags" value={tags} disabled={busy} onChange={(event) => setTags(event.target.value)} placeholder="多个标签用逗号分隔" />
+        <button className="primary-button" disabled={busy} onClick={submit}>{busy ? (isWebsite ? "正在截取首屏…" : "正在创建…") : (isWebsite ? "收藏网站" : "创建内容组")}</button>
       </section>
     </div>
   );

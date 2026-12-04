@@ -1,4 +1,4 @@
-import type { AssetRecord, FormRecord, ItemRecord, TrashRecord } from "./types";
+import type { AssetRecord, FormRecord, ItemRecord, TrashRecord, WebsiteResult } from "./types";
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(path, {
@@ -23,7 +23,13 @@ export const api = {
   async createItem(title: string, note: string, tags: string[]): Promise<ItemRecord> {
     return (await request<{ item: ItemRecord }>("/api/items", { method: "POST", body: JSON.stringify({ title, note, tags }) })).item;
   },
-  async updateItem(id: string, patch: { title?: string; note?: string; tags?: string[] }): Promise<ItemRecord> {
+  addLink(url: string, title: string, note: string, tags: string[]): Promise<WebsiteResult> {
+    return request("/api/links", { method: "POST", body: JSON.stringify({ url, title, note, tags }) });
+  },
+  recaptureLink(id: string): Promise<WebsiteResult> {
+    return request(`/api/items/${id}/recapture`, { method: "POST", body: "{}" });
+  },
+  async updateItem(id: string, patch: { title?: string; note?: string; tags?: string[]; url?: string }): Promise<ItemRecord> {
     return (await request<{ item: ItemRecord }>(`/api/items/${id}`, { method: "PATCH", body: JSON.stringify(patch) })).item;
   },
   async frontItem(id: string): Promise<ItemRecord[]> {

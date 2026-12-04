@@ -117,6 +117,7 @@ input:focus-visible, textarea:focus-visible { border-color: var(--focus); box-sh
 .form-index button.is-active span { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 6px; }
 .form-index sup { margin-left: 2px; font-size: 10px; font-variant-numeric: tabular-nums; color: #aaa9a4; vertical-align: super; }
 .form-index button.is-active sup { color: var(--muted); }
+.website-filter { margin-left: auto; padding-left: var(--space-5); border-left: 1px solid var(--line); white-space: nowrap; }
 .masonry { position: relative; width: 100%; }
 .library-card {
   position: absolute;
@@ -177,15 +178,17 @@ input:focus-visible, textarea:focus-visible { border-color: var(--focus); box-sh
   color: #fff;
   font-size: 12px;
 }
+.card-caption .card-domain { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card-order-actions { position: absolute; z-index: 3; top: var(--space-3); left: var(--space-3); display: flex; opacity: 0; transition: opacity 160ms ease; }
 .library-card:hover .card-order-actions, .library-card:focus-within .card-order-actions { opacity: 1; }
 .library-card.suppress-hover .card-order-actions { opacity: 0; }
 .card-order-actions button { width: 24px; height: 24px; display: grid; place-items: center; padding: var(--space-1); border: 0; background: rgba(255,255,255,.94); color: #4f4f4b; box-shadow: 0 2px 12px rgba(0,0,0,.12); }
 .card-order-actions button:hover { color: var(--blue); }
 .card-order-actions button svg { width: 14px; height: 14px; }
-.html-badge { position: absolute; top: var(--space-2); right: var(--space-2); z-index: 4; width: 24px; height: 24px; display: grid; place-items: center; color: #fff; background: var(--blue); box-shadow: 0 2px 12px rgba(20, 50, 130, .22); }
-.html-badge:hover { background: var(--blue-dark); }
-.html-badge svg { width: 16px; height: 16px; }
+.html-badge, .website-badge { position: absolute; top: var(--space-2); right: var(--space-2); z-index: 4; width: 24px; height: 24px; display: grid; place-items: center; color: #fff; background: var(--blue); box-shadow: 0 2px 12px rgba(20, 50, 130, .22); }
+.html-badge:hover, .website-badge:hover { background: var(--blue-dark); }
+.html-badge svg, .website-badge svg { width: 16px; height: 16px; }
+.html-badge.beside-website { right: calc(var(--space-3) + 24px); }
 .canvas-html-badge { top: var(--space-4); right: var(--space-4); }
 .quiet-state { min-height: 60vh; display: grid; place-items: center; align-content: center; gap: var(--space-4); color: var(--muted); font-size: 14px; }
 .quiet-state button { border: 0; border-bottom: 1px solid #aaa; padding: var(--space-1) 0; background: transparent; }
@@ -314,6 +317,9 @@ input:focus-visible, textarea:focus-visible { border-color: var(--focus); box-sh
 .info-float-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: var(--space-2); color: var(--muted); font-size: 10px; }
 .info-float-head > span { font-size: 12px; }
 .info-float .field-label { margin-top: var(--space-3); }
+.website-actions { display: flex; gap: var(--space-3); margin-top: var(--space-2); }
+.website-actions button { border: 0; background: transparent; padding: var(--space-1) 0; color: var(--muted); font-size: 12px; }
+.website-actions button:hover:not(:disabled) { color: var(--text); }
 .tag-list { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .tag-chip { display: inline-flex; align-items: center; gap: var(--space-1); min-height: 28px; padding: var(--space-1) var(--space-2); border: 0; background: var(--blue); color: #fff; font-size: 12px; }
 .tag-chip:hover { background: var(--blue-dark); }

@@ -161,6 +161,9 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
   const [title, setTitle] = useState(item.title);
   const [note, setNote] = useState(item.note);
   const [tags, setTags] = useState(item.tags);
+  const [websiteUrl, setWebsiteUrl] = useState(item.url ?? "");
+  const [websiteAction, setWebsiteAction] = useState<"save" | "capture" | null>(null);
+  const websiteChanged = websiteUrl.trim() !== (item.url ?? "");
   const [tagDraft, setTagDraft] = useState("");
   const [panelOpen, setPanelOpen] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -190,6 +193,8 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
     tagsRef.current = item.tags;
     lastSavedRef.current = JSON.stringify({ title: item.title, note: item.note, tags: item.tags });
   }, [item.id]);
+
+  useEffect(() => { setWebsiteUrl(item.url ?? ""); }, [item.id, item.url]);
 
   // 两种取景方式共用一套边界计算：
   // enter 进画布看的是素材本身——按中位素材的舒适显示宽度取景，不强行把全部素材塞进视口；
@@ -832,6 +837,46 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
     }
   }
 
+  async function saveWebsite() {
+    if (!websiteChanged || websiteAction) return;
+    setWebsiteAction("save");
+    try {
+      await persistDraft();
+      const updated = await api.updateItem(item.id, { url: websiteUrl });
+      setWebsiteUrl(updated.url ?? "");
+      onChange(updated);
+      onSuccess("网址已保存");
+    } catch (error) {
+      onError(error instanceof Error ? error.message : "网址保存失败。");
+    } finally {
+      setWebsiteAction(null);
+    }
+  }
+
+  async function recaptureWebsite() {
+    if (websiteChanged || websiteAction || !item.url) return;
+    setWebsiteAction("capture");
+    try {
+      const { item: updated, warning } = await api.recaptureLink(item.id);
+      if (warning) {
+        onError(warning);
+        return;
+      }
+      const wasEmpty = assetsRef.current.length === 0;
+      resetTransientState();
+      assetsRef.current = updated.assets;
+      setAssets(updated.assets);
+      if (wasEmpty) applyView("enter");
+      onChange(updated);
+      onLibraryChange();
+      onSuccess("首屏截图已更新");
+    } catch (error) {
+      onError(error instanceof Error ? error.message : "网站截图失败。");
+    } finally {
+      setWebsiteAction(null);
+    }
+  }
+
   const corners: ResizeCorner[] = ["nw", "ne", "sw", "se"];
 
   return (
@@ -968,6 +1013,23 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
             onBlur={addTag}
             placeholder="输入标签，回车添加"
           />
+          <label className="field-label" htmlFor="item-url">网址</label>
+          <input id="item-url" type="url" value={websiteUrl} autoComplete="off" placeholder="添加网站网址"
+            disabled={websiteAction !== null}
+            onChange={(event) => setWebsiteUrl(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") { event.preventDefault(); void saveWebsite(); }
+            }} />
+          {(websiteChanged || item.url) && (
+            <div className="website-actions">
+              {websiteChanged && <button type="button" disabled={websiteAction !== null} onClick={() => void saveWebsite()}>
+                {websiteAction === "save" ? "保存中…" : "保存网址"}
+              </button>}
+              {item.url && <button type="button" disabled={websiteChanged || websiteAction !== null} onClick={() => void recaptureWebsite()}>
+                {websiteAction === "capture" ? "正在截图…" : "重新截图"}
+              </button>}
+            </div>
+          )}
           <div className="material-actions">
           <button className="material-icon-button" disabled={adding} title="添加素材副本" aria-label="添加素材副本" onClick={() => fileInputRef.current?.click()}><AddMaterialIcon /></button>
           <input ref={fileInputRef} className="visually-hidden" tabIndex={-1} type="file" accept="image/*,.html,.htm" multiple onChange={(event) => { const files = [...(event.target.files ?? [])]; event.target.value = ""; void addFiles(files); }} />
