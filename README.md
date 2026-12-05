@@ -25,7 +25,6 @@ Taste 把图片和单体 HTML 收进统一 Runtime：用极简素材墙浏览，
 - Linux（生产）或 macOS（开发）
 - Node.js 22.13 或更高版本
 - pnpm 11
-- Google Chrome 或 Chromium（仅生成 HTML 缩略图时需要）
 - HEIC 解码：Linux 装 libheif 工具（`heif-dec` 或 `heif-convert`，Ubuntu 为 `libheif-examples` 与 `libheif-plugin-libde265`），macOS 使用自带 `sips`
 
 图片尺寸、预览与自动去边由 sharp 完成，两种系统行为一致。
@@ -116,13 +115,18 @@ scripts/deploy-skills.sh
 
 ## 开发与验证
 
-所有 pnpm 命令从 `app/` 执行：
+在 `app/` 安装依赖并运行测试：
 
 ```bash
-cd app
-# 前端热更新需另行启动临时服务；完整页面直接用生产构建验证
-TASTE_HOME="$(mktemp -d)" node dist-node/server/index.js
+pnpm install --frozen-lockfile
 pnpm test
+```
+
+手动预览完整页面时，从 `app/` 构建并启动隔离服务：
+
+```bash
+pnpm build
+TASTE_HOME="$(mktemp -d)" pnpm start
 ```
 
 `pnpm test` 先运行 TypeScript 与 Vite 生产构建，再通过临时 `TASTE_HOME` 覆盖存储状态机、备份恢复、图片处理、HTTP 访问边界与导出、CLI 缺配置保护、鉴权、回执重试、远程导入及独立安装，不会读取或修改正式 Runtime。CI 在 macOS 与 Ubuntu 上各跑一遍；HEIC 夹具依赖 `sips` 生成，Linux 上跳过该用例。画布和最终 CSS 变化还需要在生产构建上进行真实浏览器验证。
