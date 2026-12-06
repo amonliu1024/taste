@@ -1,13 +1,14 @@
-import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from "node:http";
-import { extname, join, normalize } from "node:path";
+import { basename, extname, join, normalize } from "node:path";
 import type { AddressInfo } from "node:net";
-import { LibraryStore } from "./library.js";
-import { zipFiles } from "./zip.js";
-import { Access, HttpError, LOGIN_PAGE } from "./auth.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { gzip } from "node:zlib";
+import { LibraryStore, type MediaVariant } from "./library.js";
+import { zipFiles } from "./zip.js";
+import { Access, HttpError, LOGIN_PAGE } from "./auth.js";
+import { parseMultipartUpload } from "./multipart.js";
 
 type Json = Record<string, unknown>;
 const HTML_SANDBOX = "sandbox allow-scripts; default-src 'self' data: blob: https:; style-src 'unsafe-inline' 'self' https:; script-src 'unsafe-inline' 'unsafe-eval' 'self' https:; img-src 'self' data: blob: https:; font-src 'self' data: https:";
@@ -53,9 +54,29 @@ function acceptsGzip(header = ""): boolean {
   return gzipWeight > 0 && gzipWeight >= (weights.get("identity") ?? 0);
 }
 
+function etagMatches(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  if (header.trim() === "*") return true;
+  const bare = etag.replace(/^W\//, "");
+  return header.split(",").some((candidate) => {
+    const trimmed = candidate.trim();
+    return trimmed === etag || trimmed.replace(/^W\//, "") === bare;
+  });
+}
+
 async function sendItemList(request: IncomingMessage, response: ServerResponse, value: unknown): Promise<void> {
   const payload = JSON.stringify(value);
-  const headers = { vary: "Accept-Encoding" };
+  const etag = `"${createHash("sha256").update(payload).digest("hex").slice(0, 16)}"`;
+  const headers: OutgoingHttpHeaders = {
+    vary: "Accept-Encoding",
+    "cache-control": "private, no-cache",
+    etag,
+  };
+  if (etagMatches(request.headers["if-none-match"], etag)) {
+    response.writeHead(304, headers);
+    response.end();
+    return;
+  }
   if (acceptsGzip(request.headers["accept-encoding"]) && Buffer.byteLength(payload) >= MIN_GZIP_BYTES) {
     const compressed = await gzipAsync(payload, { level: 1 }).catch(() => null);
     if (compressed) {
@@ -118,18 +139,40 @@ function match(path: string, pattern: RegExp): RegExpMatchArray | null {
   return path.match(pattern);
 }
 
-function serveFile(response: ServerResponse, path: string, headers: Record<string, string> = {}): void {
-  if (!existsSync(path) || !statSync(path).isFile()) {
+function serveFile(
+  request: IncomingMessage,
+  response: ServerResponse,
+  path: string,
+  headers: OutgoingHttpHeaders = {},
+  options: { etag?: string; skipConditional?: boolean } = {},
+): void {
+  if (!existsSync(path)) {
     json(response, 404, { error: "文件不存在。" });
     return;
   }
-  response.writeHead(200, {
+  const stats = statSync(path);
+  if (!stats.isFile()) {
+    json(response, 404, { error: "文件不存在。" });
+    return;
+  }
+  const etag = options.etag ?? `W/"${stats.size}-${Math.trunc(stats.mtimeMs)}"`;
+  const finalHeaders: OutgoingHttpHeaders = {
     "content-type": CONTENT_TYPES[extname(path).toLowerCase()] ?? "application/octet-stream",
-    "content-length": statSync(path).size,
+    "content-length": stats.size,
     "cache-control": "private, max-age=3600",
     "x-content-type-options": "nosniff",
+    etag,
     ...headers,
-  });
+  };
+  if (!options.skipConditional && etagMatches(request.headers["if-none-match"], etag)) {
+    response.writeHead(304, {
+      "cache-control": finalHeaders["cache-control"],
+      etag,
+    });
+    response.end();
+    return;
+  }
+  response.writeHead(200, finalHeaders);
   createReadStream(path).pipe(response);
 }
 
@@ -182,13 +225,98 @@ export function createTasteHttpServer(options: { home?: string; webRoot?: string
         }
         throw error;
       }
-      const input = (["POST", "PATCH"].includes(method) || (method === "DELETE" && (Number(request.headers["content-length"]) > 0 || request.headers["transfer-encoding"]))) ? await body(request) : {};
+
       const key = request.headers["idempotency-key"];
-      const digest = createHash("sha256").update(JSON.stringify([method, path, input])).digest("hex");
       const replyMutation = (result: { status: number; body: unknown }) => {
         if (key) response.setHeader("idempotency-key", key);
         json(response, result.status, result.body);
       };
+
+      // 文件上传支持 multipart/form-data（零 Base64 膨胀、流式落盘）与旧版 JSON Base64 两种格式。
+      if (method === "POST" && path === "/api/import/uploads") {
+        const contentType = request.headers["content-type"] ?? "";
+        if (contentType.toLowerCase().startsWith("multipart/form-data")) {
+          const parsed = await parseMultipartUpload(request, store.paths.incoming);
+          try {
+            const digest = createHash("sha256").update(JSON.stringify([
+              method,
+              path,
+              {
+                title: parsed.title,
+                note: parsed.note,
+                tags: parsed.tags,
+                itemId: parsed.itemId,
+                files: parsed.files.map((file) => [file.name, file.sha256]),
+              },
+            ])).digest("hex");
+            const result = await store.importUploadsWithReceipt(
+              parsed.files.map((file) => ({
+                name: file.name,
+                path: file.path,
+                sha256: file.sha256,
+                moveFromIncoming: true,
+              })),
+              {
+                title: parsed.title,
+                note: parsed.note,
+                tags: parsed.tags,
+                itemId: parsed.itemId,
+              },
+              { key, client, digest },
+            );
+            replyMutation(result);
+          } finally {
+            rmSync(parsed.dir, { recursive: true, force: true });
+          }
+          return;
+        }
+
+        const input = await body(request);
+        const files = Array.isArray(input.files) ? input.files.map((file) => {
+          const candidate = file as Json;
+          return { name: String(candidate.name ?? ""), data: String(candidate.data ?? "") };
+        }) : [];
+        const uploadDir = join(store.paths.incoming, `upload-${randomUUID()}`);
+        mkdirSync(uploadDir, { recursive: true, mode: 0o700 });
+        try {
+          const sources = files.map((file, index) => {
+            const safeName = basename(file.name).replace(/[\u0000-\u001f/\\]/g, "").trim() || "untitled";
+            const filePath = join(uploadDir, `${index}-${safeName}`);
+            const buffer = Buffer.from(file.data, "base64");
+            const fileHash = createHash("sha256").update(buffer).digest("hex");
+            writeFileSync(filePath, buffer, { mode: 0o600 });
+            return { name: file.name, path: filePath, sha256: fileHash, moveFromIncoming: true };
+          });
+          const digest = createHash("sha256").update(JSON.stringify([
+            method,
+            path,
+            {
+              title: input.title === undefined ? undefined : String(input.title),
+              note: input.note === undefined ? undefined : String(input.note),
+              tags: Array.isArray(input.tags) ? input.tags.map(String) : [],
+              itemId: input.itemId ? String(input.itemId) : undefined,
+              files: sources.map((source) => [source.name, source.sha256]),
+            },
+          ])).digest("hex");
+          const result = await store.importUploadsWithReceipt(
+            sources,
+            {
+              title: input.title === undefined ? undefined : String(input.title),
+              note: input.note === undefined ? undefined : String(input.note),
+              tags: Array.isArray(input.tags) ? input.tags.map(String) : [],
+              itemId: input.itemId ? String(input.itemId) : undefined,
+            },
+            { key, client, digest },
+          );
+          replyMutation(result);
+        } finally {
+          rmSync(uploadDir, { recursive: true, force: true });
+        }
+        return;
+      }
+
+      const input = (["POST", "PATCH"].includes(method) || (method === "DELETE" && (Number(request.headers["content-length"]) > 0 || request.headers["transfer-encoding"]))) ? await body(request) : {};
+      const digest = createHash("sha256").update(JSON.stringify([method, path, input])).digest("hex");
       const mutate = (status: number, action: () => unknown) => {
         replyMutation(store.executeRequest(key, client, digest, () => ({ status, body: action() })));
       };
@@ -196,6 +324,11 @@ export function createTasteHttpServer(options: { home?: string; webRoot?: string
 
       if (method === "GET" && path === "/api/health") {
         json(response, 200, { ok: true });
+        return;
+      }
+      if (method === "POST" && path === "/api/assets/check-hashes") {
+        const hashes = Array.isArray(input.hashes) ? input.hashes.map(String).slice(0, 500) : [];
+        json(response, 200, { duplicates: store.findDuplicateHashes(hashes) });
         return;
       }
       if (method === "GET" && path === "/api/items") {
@@ -256,19 +389,6 @@ export function createTasteHttpServer(options: { home?: string; webRoot?: string
         mutate(200, () => ({ items: store.reorderItems(Array.isArray(input.itemIds) ? input.itemIds.map(String) : []) }));
         return;
       }
-      if (method === "POST" && path === "/api/import/uploads") {
-        const files = Array.isArray(input.files) ? input.files.map((file) => {
-          const candidate = file as Json;
-          return { name: String(candidate.name ?? ""), data: String(candidate.data ?? "") };
-        }) : [];
-        mutate(201, () => ({ item: store.importUploads(files, {
-          title: input.title === undefined ? undefined : String(input.title),
-          note: input.note === undefined ? undefined : String(input.note),
-          tags: Array.isArray(input.tags) ? input.tags.map(String) : [],
-          itemId: input.itemId ? String(input.itemId) : undefined,
-        }) }));
-        return;
-      }
       const itemTrashMatch = match(path, /^\/api\/items\/([^/]+)\/(trash|restore)$/);
       if (method === "POST" && itemTrashMatch) {
         mutate(200, () => ({ item: itemTrashMatch[2] === "trash" ? store.trashItem(itemTrashMatch[1]) : store.restoreItem(itemTrashMatch[1]) }));
@@ -276,7 +396,7 @@ export function createTasteHttpServer(options: { home?: string; webRoot?: string
       }
       const assetMatch = match(path, /^\/api\/assets\/([^/]+)$/);
       if (method === "PATCH" && assetMatch) {
-        if (["x", "y", "width", "height"].every((key) => typeof input[key] === "number")) {
+        if (["x", "y", "width", "height"].every((field) => typeof input[field] === "number")) {
           mutate(200, () => ({ asset: store.updateLayout(assetMatch[1], {
             x: Number(input.x), y: Number(input.y), width: Number(input.width), height: Number(input.height),
           }) }));
@@ -290,7 +410,8 @@ export function createTasteHttpServer(options: { home?: string; webRoot?: string
       }
       const assetCropMatch = match(path, /^\/api\/assets\/([^/]+)\/crop$/);
       if (method === "POST" && assetCropMatch) {
-        mutate(200, () => ({ asset: store.setAssetCrop(assetCropMatch[1], input.enabled !== false) }));
+        const asset = await store.setAssetCrop(assetCropMatch[1], input.enabled !== false, mutation);
+        replyMutation({ status: 200, body: { asset } });
         return;
       }
       const assetActionMatch = match(path, /^\/api\/assets\/([^/]+)\/(trash|restore)$/);
@@ -302,7 +423,7 @@ export function createTasteHttpServer(options: { home?: string; webRoot?: string
       if (method === "GET" && path === "/api/export") {
         const files = store.exportFiles((url.searchParams.get("ids") ?? "").split(",").filter(Boolean));
         if (files.length === 1) {
-          serveFile(response, files[0].path, { "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(files[0].name)}`, "cache-control": "no-store" });
+          serveFile(request, response, files[0].path, { "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(files[0].name)}`, "cache-control": "no-store" }, { skipConditional: true });
           return;
         }
         const archive = zipFiles(files);
@@ -354,20 +475,32 @@ export function createTasteHttpServer(options: { home?: string; webRoot?: string
         return;
       }
 
-      const mediaMatch = match(path, /^\/media\/([^/]+)\/(original|preview)$/);
+      const mediaMatch = match(path, /^\/media\/([^/]+)\/(original|preview|thumb)$/);
       if (method === "GET" && mediaMatch) {
-        const file = store.resolveAssetPath(mediaMatch[1], mediaMatch[2] as "original" | "preview");
-        serveFile(response, file.path, { "content-disposition": `inline; filename*=UTF-8''${encodeURIComponent(file.name)}`, ...(file.kind === "html" ? { "content-security-policy": HTML_SANDBOX } : {}) });
+        const variant = mediaMatch[2] as MediaVariant;
+        const file = store.resolveAssetPath(mediaMatch[1], variant);
+        const versionMatches = url.searchParams.get("v") === file.version;
+        serveFile(
+          request,
+          response,
+          file.path,
+          {
+            "content-disposition": `inline; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+            "cache-control": versionMatches ? "private, max-age=31536000, immutable" : "private, max-age=3600",
+            ...(file.kind === "html" ? { "content-security-policy": HTML_SANDBOX } : {}),
+          },
+          { etag: `"${file.version}"` },
+        );
         return;
       }
       const htmlMatch = match(path, /^\/html\/([^/]+)$/);
       if (method === "GET" && htmlMatch) {
         const file = store.resolveAssetPath(htmlMatch[1], "original");
         if (file.kind !== "html") throw new Error("该文件不是 HTML。 ");
-        serveFile(response, file.path, {
+        serveFile(request, response, file.path, {
           "content-security-policy": HTML_SANDBOX,
           "cache-control": "no-store",
-        });
+        }, { skipConditional: true });
         return;
       }
 
@@ -375,7 +508,12 @@ export function createTasteHttpServer(options: { home?: string; webRoot?: string
         const relative = path === "/" ? "index.html" : normalize(path).replace(/^[/\\]+/, "");
         const candidate = join(webRoot, relative);
         if (candidate.startsWith(webRoot) && existsSync(candidate) && statSync(candidate).isFile()) {
-          serveFile(response, candidate, { "cache-control": relative === "index.html" ? "no-store" : "public, max-age=31536000, immutable" });
+          const cacheControl = relative === "index.html"
+            ? "no-store"
+            : relative === "sw.js"
+              ? "no-cache"
+              : "public, max-age=31536000, immutable";
+          serveFile(request, response, candidate, { "cache-control": cacheControl }, { skipConditional: relative === "index.html" });
           return;
         }
         const index = join(webRoot, "index.html");

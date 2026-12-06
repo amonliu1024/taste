@@ -5,7 +5,18 @@ import ConfirmPopover from "./ConfirmPopover";
 import { CloseIcon, EmptyItemIcon, FrontIcon, HtmlIcon, MoveIcon, PlusIcon, RestoreIcon, SearchIcon, TrashIcon, TrayIcon, WebsiteIcon } from "./Icons";
 import { CroppedImage, displaySize } from "./media";
 import SelectMenu from "./SelectMenu";
+import { thumbHashToDataURL } from "./thumbhash";
 import type { AssetRecord, FormRecord, ItemRecord, TrashRecord, WebsiteResult } from "./types";
+
+const prefetchedPreviewUrls = new Set<string>();
+
+function prefetchPreview(url: string): void {
+  if (prefetchedPreviewUrls.has(url)) return;
+  prefetchedPreviewUrls.add(url);
+  void fetch(url, { priority: "low" } as RequestInit).catch(() => {
+    prefetchedPreviewUrls.delete(url);
+  });
+}
 
 type Drawer = "staging" | "trash" | null;
 
@@ -551,10 +562,11 @@ function MasonryWall({ items, draggedItemId, dragPosition, onOpen, onFront, onPr
 
   return (
     <div ref={wallRef} className="masonry" style={{ height }} aria-label="内容库">
-      {items.map((item) => (
+      {items.map((item, index) => (
         <LibraryCard
           key={item.id}
           item={item}
+          priority={index < 12}
           style={placements.get(item.id)}
           isDragging={draggedItemId === item.id}
           dragPosition={draggedItemId === item.id ? dragPosition : null}
@@ -568,8 +580,9 @@ function MasonryWall({ items, draggedItemId, dragPosition, onOpen, onFront, onPr
   );
 }
 
-function LibraryCard({ item, style, isDragging, dragPosition, onOpen, onFront, onPress, register }: {
+function LibraryCard({ item, priority, style, isDragging, dragPosition, onOpen, onFront, onPress, register }: {
   item: ItemRecord;
+  priority: boolean;
   style?: CSSProperties;
   isDragging: boolean;
   dragPosition: { id: string; top: number; left: number } | null;
@@ -581,17 +594,65 @@ function LibraryCard({ item, style, isDragging, dragPosition, onOpen, onFront, o
   const cover = item.assets[0];
   const domain = item.url ? new URL(item.url).hostname : null;
   const [suppressHover, setSuppressHover] = useState(false);
+  const hoverTimerRef = useRef<number | null>(null);
+  const placeholderUrl = useMemo(() => thumbHashToDataURL(cover?.thumbhash), [cover?.thumbhash]);
   const cardStyle = isDragging && dragPosition
     ? { top: dragPosition.top, left: dragPosition.left }
     : style;
+  const openStyle: CSSProperties | undefined = placeholderUrl
+    ? { backgroundImage: `url(${placeholderUrl})` }
+    : undefined;
+
+  useEffect(() => () => {
+    if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
+  }, []);
+
+  function schedulePrefetch() {
+    if (!cover || (cover.kind === "html" && !cover.hasPreview)) return;
+    if (!cover.previewUrl || cover.previewUrl === cover.thumbUrl) return;
+    if (prefetchedPreviewUrls.has(cover.previewUrl)) return;
+    if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
+    hoverTimerRef.current = window.setTimeout(() => {
+      hoverTimerRef.current = null;
+      prefetchPreview(cover.previewUrl);
+    }, 120);
+  }
+
+  function cancelPrefetch() {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  }
+
   return (
-    <article ref={register} style={cardStyle} data-library-item-id={item.id} className={`library-card ${cover ? "" : "is-empty"} ${isDragging ? "is-dragging" : ""} ${suppressHover ? "suppress-hover" : ""}`} onPointerDown={onPress} onPointerLeave={() => setSuppressHover(false)} onDragStart={(event) => event.preventDefault()}>
-      <button className="library-card-open" onClick={onOpen} aria-label={item.title}>
+    <article
+      ref={register}
+      style={cardStyle}
+      data-library-item-id={item.id}
+      className={`library-card ${cover ? "" : "is-empty"} ${isDragging ? "is-dragging" : ""} ${suppressHover ? "suppress-hover" : ""}`}
+      onPointerDown={onPress}
+      onPointerEnter={schedulePrefetch}
+      onPointerLeave={() => { cancelPrefetch(); setSuppressHover(false); }}
+      onDragStart={(event) => event.preventDefault()}
+    >
+      <button className="library-card-open" style={openStyle} onClick={onOpen} aria-label={item.title}>
         {!cover ? (
           <span className="empty-card"><PlusIcon />{!item.url && <span>{item.title}</span>}</span>
         ) : cover.kind === "html" && !cover.hasPreview
           ? <span className="html-placeholder">HTML</span>
-          : <CroppedImage asset={cover} fit="block" src={cover.previewUrl} alt="" loading="lazy" draggable={false} />}
+          : (
+            <CroppedImage
+              asset={cover}
+              fit="block"
+              src={cover.thumbUrl}
+              alt=""
+              loading={priority ? "eager" : "lazy"}
+              fetchPriority={priority ? "high" : "auto"}
+              decoding="async"
+              draggable={false}
+            />
+          )}
       </button>
       <span className="card-order-actions">
         <button onClick={(event) => { event.currentTarget.blur(); setSuppressHover(true); onFront(); }} aria-label={`将${item.title}移到最前`} title="移到最前"><FrontIcon /></button>
@@ -731,7 +792,7 @@ function LibraryDrawer({ kind, items, onClose, onChanged, onOpen, onError }: {
           {staged.length === 0 && <div className="drawer-empty">没有暂存素材</div>}
           {staged.map((asset) => (
             <div className="drawer-row is-staged" key={asset.id}>
-              {asset.kind === "html" && !asset.hasPreview ? <span className="drawer-placeholder">HTML</span> : <img src={asset.previewUrl} alt="" />}
+              {asset.kind === "html" && !asset.hasPreview ? <span className="drawer-placeholder">HTML</span> : <img src={asset.thumbUrl} alt="" loading="lazy" decoding="async" />}
               <div><span>{asset.name}</span></div>
               <div className="drawer-row-actions">
                 <button disabled={busy} onClick={() => act(() => api.createFromStaged([asset.id]))} title="建立内容组" aria-label="建立内容组"><EmptyItemIcon /></button>
@@ -747,9 +808,9 @@ function LibraryDrawer({ kind, items, onClose, onChanged, onOpen, onError }: {
             {trash.items.length === 0 && trash.assets.length === 0 && <div className="drawer-empty">废纸篓是空的</div>}
             {trash.items.map((item) => {
               const cover = item.assets.find((asset) => asset.id === item.coverAssetId) ?? item.assets[0];
-              return <div className="drawer-row" key={item.id}>{cover && (cover.kind === "html" && !cover.hasPreview ? <span className="drawer-placeholder">HTML</span> : <img src={cover.previewUrl} alt="" />)}<div><span>{item.title}</span><button disabled={busy} onClick={() => act(async () => { const restored = await api.restoreItem(item.id); onOpen(restored); })}><RestoreIcon />恢复</button></div></div>;
+              return <div className="drawer-row" key={item.id}>{cover && (cover.kind === "html" && !cover.hasPreview ? <span className="drawer-placeholder">HTML</span> : <img src={cover.thumbUrl} alt="" loading="lazy" decoding="async" />)}<div><span>{item.title}</span><button disabled={busy} onClick={() => act(async () => { const restored = await api.restoreItem(item.id); onOpen(restored); })}><RestoreIcon />恢复</button></div></div>;
             })}
-            {trash.assets.map((asset) => <div className="drawer-row" key={asset.id}>{asset.kind === "html" && !asset.hasPreview ? <span className="drawer-placeholder">HTML</span> : <img src={asset.previewUrl} alt="" />}<div><span>{asset.name}</span><button disabled={busy} onClick={() => act(() => api.restoreAsset(asset.id))}><RestoreIcon />恢复</button></div></div>)}
+            {trash.assets.map((asset) => <div className="drawer-row" key={asset.id}>{asset.kind === "html" && !asset.hasPreview ? <span className="drawer-placeholder">HTML</span> : <img src={asset.thumbUrl} alt="" loading="lazy" decoding="async" />}<div><span>{asset.name}</span><button disabled={busy} onClick={() => act(() => api.restoreAsset(asset.id))}><RestoreIcon />恢复</button></div></div>)}
           </div>
           {(trashCount > 0 || trash.items.length > 0) && <ConfirmPopover message={`将永久删除 ${trashCount} 个素材和 ${trash.items.length} 个内容组。Taste 无法恢复。`} confirmLabel="永久清空" onConfirm={() => act(() => api.emptyTrash())} trigger={<button className="empty-trash" disabled={busy}>永久清空废纸篓</button>} />}
         </>

@@ -1,10 +1,14 @@
-import { existsSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, extname, join } from "node:path";
-import { spawn, spawnSync } from "node:child_process";
+import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { extname, join } from "node:path";
+import { execFile, spawn } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import { setTimeout } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import sharp from "sharp";
 import { createCaptureProxy } from "./capture-network.js";
+import { rgbaToThumbHash } from "./thumbhash.js";
+
+const execFileAsync = promisify(execFile);
 
 const CHROME_CANDIDATES = [
   "/usr/bin/google-chrome",
@@ -22,28 +26,15 @@ const HEIC_DECODERS: Array<{ command: string; args: (source: string, destination
   { command: "/opt/homebrew/bin/heif-dec", args: (source, destination) => ["-q", "92", source, destination] },
   { command: "/usr/bin/sips", args: (source, destination) => ["-s", "format", "jpeg", "-s", "formatOptions", "92", source, "--out", destination] },
 ];
-const IMAGE_WORKER = join(dirname(fileURLToPath(import.meta.url)), "image-worker.js");
 
-function image(args: string[]): string | null {
-  const result = spawnSync(process.execPath, [IMAGE_WORKER, ...args], { encoding: "utf8", timeout: 120_000 });
-  return result.status === 0 ? result.stdout : null;
-}
-
-// 预览图最长边的上限。注意：只有原图超过它才压缩，小图绝不放大（放大 = 糊）。
-// 画布可以把单张素材放到接近满屏，预览必须留够像素，否则一放大就发虚；
-// 调整这个值后，使用 server/maintenance.ts 的 regenerate-previews 入口重建既有预览。
+// 列表与抽屉用缩略图上限（像素）：首页卡片宽 ~280-380px，640px 在 Retina 屏足够清晰，体积约 15-45KB。
+export const THUMB_CAP = 640;
+// 画布高清预览上限：只有原图超过它才压缩，小图绝不放大（放大 = 糊）。
 export const PREVIEW_CAP = 2400;
 
 export interface Dimensions {
   width: number;
   height: number;
-}
-
-export function readImageDimensions(path: string): Dimensions | null {
-  const output = image(["dimensions", path]);
-  if (!output) return null;
-  const { width, height } = JSON.parse(output) as { width?: number; height?: number };
-  return width && height && width > 0 && height > 0 ? { width, height } : null;
 }
 
 export interface CropBox {
@@ -52,6 +43,16 @@ export interface CropBox {
   width: number;
   height: number;
 }
+
+export interface ProcessedImage {
+  dimensions: Dimensions | null;
+  crop: CropBox | null;
+  previewPath: string | null;
+  thumbPath: string | null;
+  thumbhash: string | null;
+}
+
+const inside = (size: number) => ({ width: size, height: size, fit: "inside" as const, withoutEnlargement: true });
 
 // 检测时把图缩到这个长边再读像素：足够定位边界，也不拖慢导入。
 const PROBE_SIZE = 800;
@@ -70,151 +71,243 @@ const MIN_TRIM_RATIO = 0.005;
 // 裁后内容不足原图 15% 的宽或高时放弃裁切：多半是近乎空白的图，而不是有边框的截图。
 const MIN_CONTENT_RATIO = 0.15;
 
-interface Bitmap {
-  width: number;
-  height: number;
-  channels: number;
-  pixel(x: number, y: number): number[];
-}
-
-// 读取 image-worker 输出的无填充 RGB 原始像素（行序自上而下）。
-function rawBitmap(data: Buffer, width: number, height: number, channels: number): Bitmap | null {
-  if (width <= 0 || height <= 0 || data.length < width * height * channels) return null;
-  return {
-    width,
-    height,
-    channels,
-    pixel(x, y) {
-      const start = (y * width + x) * channels;
-      return Array.from(data.subarray(start, start + channels));
-    },
-  };
-}
-
-function median(values: number[]): number {
-  const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.floor(sorted.length / 2)];
-}
-
 type Side = "top" | "bottom" | "left" | "right";
 
-// 从四条边各自向内推进，只要整行（列）仍是该边的主色就继续；每条边独立取色，
-// 所以白边、黑边、彩色边、上下黑条或四边不同色都能处理。
-// 同时判断每条边的裁切线是否“稀疏”：内容与边框同底色时需要回留边距，实体边缘则贴边裁。
-function findContentEdges(bitmap: Bitmap): { edges: Record<Side, number>; sparse: Record<Side, boolean> } {
-  const { width, height, channels } = bitmap;
-  const line = (index: number, horizontal: boolean, from: number, to: number) => {
-    const pixels: number[][] = [];
-    for (let position = from; position < to; position += 1) {
-      pixels.push(horizontal ? bitmap.pixel(position, index) : bitmap.pixel(index, position));
+// 直接读写 Uint8Array 像素偏移，避免为每个像素创建临时数组，算法语义与原版完全一致。
+function findContentEdges(data: Uint8Array, width: number, height: number, channels: number): { edges: Record<Side, number>; sparse: Record<Side, boolean> } {
+  const scratch = new Uint8Array(Math.max(width, height));
+  const reference = new Uint8Array(channels);
+
+  const dominantInto = (index: number, horizontal: boolean, from: number, to: number, target: Uint8Array) => {
+    const length = to - from;
+    if (length <= 0) return;
+    const mid = length >> 1;
+    for (let channel = 0; channel < channels; channel += 1) {
+      for (let i = 0; i < length; i += 1) {
+        const pos = from + i;
+        const offset = ((horizontal ? index * width + pos : pos * width + index) * channels) + channel;
+        scratch[i] = data[offset];
+      }
+      const slice = scratch.subarray(0, length);
+      slice.sort();
+      target[channel] = slice[mid];
     }
-    return pixels;
   };
-  const dominant = (pixels: number[][]) => Array.from({ length: channels }, (_, channel) => median(pixels.map((pixel) => pixel[channel])));
-  const matching = (pixels: number[][], reference: number[]) => pixels
-    .filter((pixel) => pixel.every((value, channel) => Math.abs(value - reference[channel]) <= EDGE_TOLERANCE)).length;
-  const uniform = (pixels: number[][], reference: number[]) => pixels.length - matching(pixels, reference) <= Math.floor(pixels.length * EDGE_OUTLIER_RATIO);
+
+  const countMatching = (index: number, horizontal: boolean, from: number, to: number, ref: Uint8Array): number => {
+    let matched = 0;
+    for (let pos = from; pos < to; pos += 1) {
+      const base = (horizontal ? index * width + pos : pos * width + index) * channels;
+      let ok = true;
+      for (let channel = 0; channel < channels; channel += 1) {
+        if (Math.abs(data[base + channel] - ref[channel]) > EDGE_TOLERANCE) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) matched += 1;
+    }
+    return matched;
+  };
+
+  const isUniform = (index: number, horizontal: boolean, from: number, to: number, ref: Uint8Array): boolean => {
+    const length = to - from;
+    return length - countMatching(index, horizontal, from, to, ref) <= Math.floor(length * EDGE_OUTLIER_RATIO);
+  };
+
   // 截图最外圈常有 1–2px 的描边或压缩杂色，允许跳过这几行再找边框；取推进最深的起点。
-  const scan = (count: number, lineAt: (step: number) => number[][]) => {
-    let best = { depth: 0, reference: [] as number[] };
-    for (let start = 0; start <= Math.min(EDGE_ARTIFACT_LINES, count - 1); start += 1) {
-      const reference = dominant(lineAt(start));
+  const scan = (count: number, indexAt: (step: number) => number, horizontal: boolean, from: number, to: number) => {
+    let bestDepth = 0;
+    const bestRef = new Uint8Array(channels);
+    const maxStart = Math.min(EDGE_ARTIFACT_LINES, count - 1);
+    for (let start = 0; start <= maxStart; start += 1) {
+      dominantInto(indexAt(start), horizontal, from, to, reference);
       let step = start;
-      while (step < count && uniform(lineAt(step), reference)) step += 1;
-      if (step > start && step > best.depth) best = { depth: step, reference };
+      while (step < count && isUniform(indexAt(step), horizontal, from, to, reference)) step += 1;
+      if (step > start && step > bestDepth) {
+        bestDepth = step;
+        bestRef.set(reference);
+      }
     }
-    return best;
+    return { depth: bestDepth, reference: bestRef };
   };
-  const top = scan(height, (step) => line(step, true, 0, width));
-  if (top.depth >= height) return { edges: { top: 0, bottom: 0, left: 0, right: 0 }, sparse: { top: false, bottom: false, left: false, right: false } };
-  const bottom = scan(height - top.depth, (step) => line(height - 1 - step, true, 0, width));
-  const left = scan(width, (step) => line(step, false, top.depth, height - bottom.depth));
-  const right = scan(width - left.depth, (step) => line(width - 1 - step, false, top.depth, height - bottom.depth));
-  // 在内容框范围内看紧贴裁切线的第一行（列）：大多仍是边框色，说明内容是零散文字或非方形物体。
-  const box = { x0: left.depth, x1: width - right.depth, y0: top.depth, y1: height - bottom.depth };
-  const isSparse = (scanned: { depth: number; reference: number[] }, edge: number[][]) =>
-    scanned.depth > 0 && edge.length > 0 && matching(edge, scanned.reference) >= edge.length * SPARSE_EDGE_RATIO;
+
+  const top = scan(height, (step) => step, true, 0, width);
+  if (top.depth >= height) {
+    return {
+      edges: { top: 0, bottom: 0, left: 0, right: 0 },
+      sparse: { top: false, bottom: false, left: false, right: false },
+    };
+  }
+  const bottom = scan(height - top.depth, (step) => height - 1 - step, true, 0, width);
+  const left = scan(width, (step) => step, false, top.depth, height - bottom.depth);
+  const right = scan(width - left.depth, (step) => width - 1 - step, false, top.depth, height - bottom.depth);
+
+  const x0 = left.depth;
+  const x1 = width - right.depth;
+  const y0 = top.depth;
+  const y1 = height - bottom.depth;
+  const isSparse = (scanned: { depth: number; reference: Uint8Array }, index: number, horizontal: boolean, from: number, to: number) => {
+    const length = to - from;
+    return scanned.depth > 0 && length > 0 && countMatching(index, horizontal, from, to, scanned.reference) >= length * SPARSE_EDGE_RATIO;
+  };
+
   return {
     edges: { top: top.depth, bottom: bottom.depth, left: left.depth, right: right.depth },
     sparse: {
-      top: isSparse(top, line(box.y0, true, box.x0, box.x1)),
-      bottom: isSparse(bottom, line(box.y1 - 1, true, box.x0, box.x1)),
-      left: isSparse(left, line(box.x0, false, box.y0, box.y1)),
-      right: isSparse(right, line(box.x1 - 1, false, box.y0, box.y1)),
+      top: isSparse(top, y0, true, x0, x1),
+      bottom: isSparse(bottom, y1 - 1, true, x0, x1),
+      left: isSparse(left, x0, false, y0, y1),
+      right: isSparse(right, x1 - 1, false, y0, y1),
     },
   };
 }
 
-// 检测截图四周的纯色边框，返回原图像素坐标下的内容区域；没有明显边框时返回 null。
-// 只产出裁切框，原图与预览文件都不改动；GIF 各帧内容不同，不参与检测。
-export function detectContentCrop(source: string, dimensions: Dimensions | null, probeBase: string): CropBox | null {
-  if (!dimensions || extname(source).toLowerCase() === ".gif") return null;
-  const probe = `${probeBase}-probe.raw`;
+function cropFromRaw(data: Uint8Array, width: number, height: number, channels: number, dimensions: Dimensions): CropBox | null {
+  if (width <= 0 || height <= 0 || data.length < width * height * channels) return null;
+  const { edges, sparse } = findContentEdges(data, width, height, channels);
+  const longSide = Math.max(width, height);
+  const breathing = Math.round(longSide * BREATHING_RATIO);
+  const trimmed = Object.fromEntries((Object.keys(edges) as Side[]).map((side) => {
+    const depth = edges[side];
+    if (depth < longSide * MIN_TRIM_RATIO) return [side, 0];
+    return [side, sparse[side] ? Math.max(0, depth - breathing) : depth];
+  })) as Record<Side, number>;
+  if (!trimmed.top && !trimmed.bottom && !trimmed.left && !trimmed.right) return null;
+  const scaleX = dimensions.width / width;
+  const scaleY = dimensions.height / height;
+  const x = Math.floor(trimmed.left * scaleX);
+  const y = Math.floor(trimmed.top * scaleY);
+  const cropWidth = Math.min(dimensions.width, Math.ceil((width - trimmed.right) * scaleX)) - x;
+  const cropHeight = Math.min(dimensions.height, Math.ceil((height - trimmed.bottom) * scaleY)) - y;
+  if (cropWidth < dimensions.width * MIN_CONTENT_RATIO || cropHeight < dimensions.height * MIN_CONTENT_RATIO) return null;
+  return { x, y, width: cropWidth, height: cropHeight };
+}
+
+export async function readImageDimensions(path: string): Promise<Dimensions | null> {
   try {
-    const size = Math.min(PROBE_SIZE, Math.max(dimensions.width, dimensions.height));
-    const output = image(["probe", source, String(size), probe]);
-    if (!output || !existsSync(probe)) return null;
-    const info = JSON.parse(output) as { width: number; height: number; channels: number };
-    const bitmap = rawBitmap(readFileSync(probe), info.width, info.height, info.channels);
-    if (!bitmap) return null;
-    const { edges, sparse } = findContentEdges(bitmap);
-    const longSide = Math.max(bitmap.width, bitmap.height);
-    const breathing = Math.round(longSide * BREATHING_RATIO);
-    const trimmed = Object.fromEntries((Object.keys(edges) as Side[]).map((side) => {
-      const depth = edges[side];
-      if (depth < longSide * MIN_TRIM_RATIO) return [side, 0];
-      return [side, sparse[side] ? Math.max(0, depth - breathing) : depth];
-    })) as Record<Side, number>;
-    if (!trimmed.top && !trimmed.bottom && !trimmed.left && !trimmed.right) return null;
-    const scaleX = dimensions.width / bitmap.width;
-    const scaleY = dimensions.height / bitmap.height;
-    const x = Math.floor(trimmed.left * scaleX);
-    const y = Math.floor(trimmed.top * scaleY);
-    const width = Math.min(dimensions.width, Math.ceil((bitmap.width - trimmed.right) * scaleX)) - x;
-    const height = Math.min(dimensions.height, Math.ceil((bitmap.height - trimmed.bottom) * scaleY)) - y;
-    if (width < dimensions.width * MIN_CONTENT_RATIO || height < dimensions.height * MIN_CONTENT_RATIO) return null;
-    return { x, y, width, height };
+    const { width, height } = await sharp(path).metadata();
+    return width && height && width > 0 && height > 0 ? { width, height } : null;
   } catch {
     return null;
-  } finally {
-    rmSync(probe, { force: true });
+  }
+}
+
+export async function detectContentCrop(source: string, dimensions: Dimensions | null): Promise<CropBox | null> {
+  if (!dimensions || extname(source).toLowerCase() === ".gif") return null;
+  try {
+    const size = Math.min(PROBE_SIZE, Math.max(dimensions.width, dimensions.height));
+    const { data, info } = await sharp(source).resize(inside(size)).raw().toBuffer({ resolveWithObject: true });
+    return cropFromRaw(data, info.width, info.height, info.channels, dimensions);
+  } catch {
+    return null;
+  }
+}
+
+export async function computeThumbHash(source: string, crop: CropBox | null, dimensions: Dimensions | null): Promise<string | null> {
+  try {
+    let pipeline = sharp(source).rotate();
+    if (crop && dimensions && crop.width > 0 && crop.height > 0) {
+      const meta = await sharp(source).metadata();
+      const oriented = !meta.orientation || meta.orientation <= 4;
+      if (oriented && crop.x + crop.width <= dimensions.width && crop.y + crop.height <= dimensions.height) {
+        pipeline = sharp(source).extract({ left: crop.x, top: crop.y, width: crop.width, height: crop.height });
+      }
+    }
+    const { data, info } = await pipeline.resize(inside(100)).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    return rgbaToThumbHash(info.width, info.height, data);
+  } catch {
+    return null;
   }
 }
 
 // 浏览器无法直接显示的图片格式（如 iPhone 的 HEIC）在导入时转成 JPEG 保存。
-export function convertToJpeg(source: string, destination: string): boolean {
+export async function convertToJpeg(source: string, destination: string): Promise<boolean> {
   const decoder = HEIC_DECODERS.find((candidate) => existsSync(candidate.command));
   if (!decoder) return false;
-  const result = spawnSync(decoder.command, decoder.args(source, destination), { encoding: "utf8", timeout: 120_000 });
-  return result.status === 0 && existsSync(destination);
+  try {
+    await execFileAsync(decoder.command, decoder.args(source, destination), { encoding: "utf8", timeout: 120_000 });
+    return existsSync(destination);
+  } catch {
+    return false;
+  }
 }
 
-// 生成图片预览，返回写出的 .webp 路径，失败返回 null。
-// 规则：
-// - 小图（最长边 <= PREVIEW_CAP）绝不放大，保留原始分辨率，只转码；
-// - 超过上限才压缩到 PREVIEW_CAP；
-// - 一律输出 WebP（质量 85）：同样清晰度下体积约为 JPEG/PNG 的三成，透明通道也能保留。
-//   复制和导出始终取原图，预览格式不影响用户拿到的文件。
-export function createImagePreview(source: string, destinationBase: string, dimensions: Dimensions | null): string | null {
+// 主进程异步单次流水线：一次读取同时产出尺寸、自动去边裁切框、2400px 高清预览、640px 列表缩略图与 ThumbHash。
+export async function processImage(
+  source: string,
+  destinationBase: string,
+  options: { skipCrop?: boolean; dimensions?: Dimensions | null } = {},
+): Promise<ProcessedImage> {
+  const dimensions = options.dimensions ?? await readImageDimensions(source);
+  const previewDestination = `${destinationBase}.webp`;
+  const thumbDestination = `${destinationBase}-thumb.webp`;
   const maxDimension = dimensions ? Math.max(dimensions.width, dimensions.height) : Number.POSITIVE_INFINITY;
-  const destination = destinationBase + ".webp";
-  const args = ["webp", source, destination, ...(maxDimension > PREVIEW_CAP ? [String(PREVIEW_CAP)] : [])];
-  return image(args) !== null && existsSync(destination) ? destination : null;
+  const shouldCrop = !options.skipCrop && dimensions !== null && extname(source).toLowerCase() !== ".gif";
+
+  const base = sharp(source);
+  const previewTask = (async () => {
+    try {
+      let pipeline = base.clone().keepMetadata();
+      if (maxDimension > PREVIEW_CAP) pipeline = pipeline.resize(inside(PREVIEW_CAP));
+      await pipeline.webp({ quality: 85 }).toFile(previewDestination);
+      return existsSync(previewDestination) ? previewDestination : null;
+    } catch {
+      return null;
+    }
+  })();
+
+  const thumbTask = (async () => {
+    try {
+      await base.clone().rotate().resize(inside(THUMB_CAP)).webp({ quality: 75 }).toFile(thumbDestination);
+      return existsSync(thumbDestination) ? thumbDestination : null;
+    } catch {
+      return null;
+    }
+  })();
+
+  const cropTask = (async () => {
+    if (!shouldCrop || !dimensions) return null;
+    try {
+      const size = Math.min(PROBE_SIZE, Math.max(dimensions.width, dimensions.height));
+      const { data, info } = await base.clone().resize(inside(size)).raw().toBuffer({ resolveWithObject: true });
+      return cropFromRaw(data, info.width, info.height, info.channels, dimensions);
+    } catch {
+      return null;
+    }
+  })();
+
+  const [previewPath, thumbPath, crop] = await Promise.all([previewTask, thumbTask, cropTask]);
+  const thumbhash = await computeThumbHash(thumbPath && !crop ? thumbPath : source, crop, dimensions);
+
+  return { dimensions, crop, previewPath, thumbPath, thumbhash };
 }
 
-export function createHtmlPreview(source: string, destination: string): boolean {
+export async function createHtmlPreview(source: string, destinationBase: string): Promise<{ previewPath: string | null; thumbPath: string | null; thumbhash: string | null }> {
   const chrome = CHROME_CANDIDATES.find(existsSync);
-  if (!chrome) return false;
-  const result = spawnSync(
-    chrome,
-    [
-      ...CHROME_FLAGS,
-      `--screenshot=${destination}`,
-      `file://${source}`,
-    ],
-    { encoding: "utf8", timeout: 30_000 },
-  );
-  return result.status === 0 && existsSync(destination);
+  if (!chrome) return { previewPath: null, thumbPath: null, thumbhash: null };
+  const previewPath = `${destinationBase}.jpg`;
+  const thumbDestination = `${destinationBase}-thumb.webp`;
+  if (existsSync(previewPath)) unlinkSync(previewPath);
+  try {
+    await execFileAsync(
+      chrome,
+      [...CHROME_FLAGS, `--screenshot=${previewPath}`, `file://${source}`],
+      { encoding: "utf8", timeout: 30_000 },
+    );
+  } catch {
+    return { previewPath: null, thumbPath: null, thumbhash: null };
+  }
+  if (!existsSync(previewPath)) return { previewPath: null, thumbPath: null, thumbhash: null };
+  let thumbPath: string | null = null;
+  try {
+    await sharp(previewPath).resize(inside(THUMB_CAP)).webp({ quality: 75 }).toFile(thumbDestination);
+    if (existsSync(thumbDestination)) thumbPath = thumbDestination;
+  } catch {
+    thumbPath = null;
+  }
+  const thumbhash = await computeThumbHash(thumbPath ?? previewPath, null, null);
+  return { previewPath, thumbPath, thumbhash };
 }
 
 interface DevToolsMessage {
@@ -307,19 +400,5 @@ export async function createWebsitePreview(url: URL, address: string, directory:
   } finally {
     chrome.kill();
     await Promise.all([closed, proxy.close()]);
-  }
-}
-
-// destinationBase 不带扩展名；返回实际生成的预览路径（图片是 .webp，HTML 是 .jpg）。
-export function createPreview(kind: "image" | "html", source: string, destinationBase: string, dimensions: Dimensions | null): string | null {
-  try {
-    if (kind === "html") {
-      const destination = destinationBase + ".jpg";
-      if (existsSync(destination)) unlinkSync(destination);
-      return createHtmlPreview(source, destination) ? destination : null;
-    }
-    return createImagePreview(source, destinationBase, dimensions);
-  } catch {
-    return null;
   }
 }

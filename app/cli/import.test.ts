@@ -87,12 +87,20 @@ test("CLI retries a committed import after a lost response and preserves a sourc
     const proxy = createServer(async (req, res) => {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
-      const response = await fetch(`http://127.0.0.1:${address.port}${req.url}`, { method: req.method,
-        headers: { authorization: String(req.headers.authorization), "content-type": "application/json", "idempotency-key": String(req.headers["idempotency-key"]) }, body: Buffer.concat(chunks) });
+      const forwardHeaders: Record<string, string> = { authorization: String(req.headers.authorization) };
+      if (req.headers["content-type"]) forwardHeaders["content-type"] = String(req.headers["content-type"]);
+      if (req.headers["idempotency-key"]) forwardHeaders["idempotency-key"] = String(req.headers["idempotency-key"]);
+      const response = await fetch(`http://127.0.0.1:${address.port}${req.url}`, {
+        method: req.method,
+        headers: forwardHeaders,
+        body: Buffer.concat(chunks),
+      });
       const bytes = Buffer.from(await response.arrayBuffer());
-      if (loseResponse) { loseResponse = false; res.destroy(); return; }
-      if (changeSource) { writeFileSync(source, PNG_B); changeSource = false; }
-      res.writeHead(response.status, { "content-type": "application/json", "idempotency-key": String(response.headers.get("idempotency-key")) });
+      if (loseResponse && req.url === "/api/import/uploads") { loseResponse = false; res.destroy(); return; }
+      if (changeSource && req.url === "/api/import/uploads") { writeFileSync(source, PNG_B); changeSource = false; }
+      const responseHeaders: Record<string, string> = { "content-type": "application/json" };
+      if (response.headers.get("idempotency-key")) responseHeaders["idempotency-key"] = String(response.headers.get("idempotency-key"));
+      res.writeHead(response.status, responseHeaders);
       res.end(bytes);
     });
     await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
@@ -112,6 +120,55 @@ test("CLI retries a committed import after a lost response and preserves a sourc
       assert.equal(JSON.parse(result.stdout).item.assets.length, 1);
       assert.equal(existsSync(source), false);
       assert.equal(runtime.store.listItems().length, 1);
+    } finally {
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      await runtime.close();
+    }
+  });
+});
+
+test("CLI prechecks file hashes and rejects duplicates without uploading bytes", async () => {
+  await withRemote(async (_taste, root) => {
+    const { createServer } = await import("node:http");
+    const runtime = createTasteHttpServer({ home: join(root, "precheck-runtime"), clients: { test: "t".repeat(32) } });
+    const address = await runtime.listen(0);
+    let uploadCalls = 0;
+    const proxy = createServer(async (req, res) => {
+      if (req.url === "/api/import/uploads") uploadCalls += 1;
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const headers: Record<string, string> = { authorization: String(req.headers.authorization) };
+      if (req.headers["content-type"]) headers["content-type"] = String(req.headers["content-type"]);
+      if (req.headers["idempotency-key"]) headers["idempotency-key"] = String(req.headers["idempotency-key"]);
+      const response = await fetch(`http://127.0.0.1:${address.port}${req.url}`, {
+        method: req.method,
+        headers,
+        body: req.method === "GET" ? undefined : Buffer.concat(chunks),
+      });
+      const outHeaders: Record<string, string> = { "content-type": "application/json" };
+      if (response.headers.get("idempotency-key")) outHeaders["idempotency-key"] = String(response.headers.get("idempotency-key"));
+      res.writeHead(response.status, outHeaders);
+      res.end(Buffer.from(await response.arrayBuffer()));
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    const source = join(root, "dup.png");
+    writeFileSync(source, PNG_A);
+    const env = {
+      ...process.env,
+      TASTE_URL: `http://127.0.0.1:${(proxy.address() as { port: number }).port}`,
+      TASTE_TOKEN: "t".repeat(32),
+      TASTE_CONFIG: join(root, "client.json"),
+      TASTE_HOME: join(root, "unused-runtime"),
+    };
+    try {
+      await promisify(execFile)(process.execPath, [CLI, "import", source, "--copy"], { env });
+      assert.equal(uploadCalls, 1);
+      await assert.rejects(
+        promisify(execFile)(process.execPath, [CLI, "import", source, "--copy"], { env }),
+        /重复文件已存在/,
+      );
+      // 重复导入被预检直接拦截，不应再触发上传请求。
+      assert.equal(uploadCalls, 1);
     } finally {
       await new Promise<void>((resolve) => proxy.close(() => resolve()));
       await runtime.close();

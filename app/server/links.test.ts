@@ -182,11 +182,11 @@ test("Chrome captures a public destination through the proxy, and recapture repl
   assert.deepEqual(readdirSync(join(home, ".incoming")), []);
 });
 
-test("opening a library without website columns preserves its content and files", () => {
+test("opening a library without website columns preserves its content and files", async () => {
   const home = mkdtempSync(join(tmpdir(), "taste-legacy-url-"));
   try {
     const original = new LibraryStore(home);
-    const saved = original.importUploads([{ name: "pixel.png", data: PIXEL }], { title: "旧素材", note: "旧备注", tags: ["版式"] });
+    const saved = await original.importUploads([{ name: "pixel.png", data: PIXEL }], { title: "旧素材", note: "旧备注", tags: ["版式"] });
     original.close();
     const oldDb = new DatabaseSync(join(home, "db", "taste.sqlite"));
     oldDb.exec("DROP INDEX idx_items_active_url; ALTER TABLE items DROP COLUMN capture_asset_id; ALTER TABLE items DROP COLUMN url");

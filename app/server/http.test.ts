@@ -88,7 +88,7 @@ test("HTTP uses the store contract and blocks cross-origin writes", async () => 
   }
 });
 
-test("HTTP negotiates gzip for large item lists", async () => {
+test("HTTP negotiates gzip and ETag/304 for item lists", async () => {
   const root = mkdtempSync(join(tmpdir(), "taste-http-gzip-"));
   const server = createTasteHttpServer({ home: join(root, "runtime"), webRoot: join(root, "web") });
   const address = await server.listen(0);
@@ -113,8 +113,16 @@ test("HTTP negotiates gzip for large item lists", async () => {
     assert.equal(compressed.status, 200);
     assert.equal(compressed.headers.get("content-encoding"), "gzip");
     assert.equal(compressed.headers.get("vary"), "Accept-Encoding");
-    assert.equal(compressed.headers.get("cache-control"), "no-store");
+    assert.equal(compressed.headers.get("cache-control"), "private, no-cache");
+    const etag = compressed.headers.get("etag");
+    assert.ok(etag);
     assert.deepEqual(await compressed.json(), expected);
+
+    const notModified = await fetch(`${base}/api/items?q=${encodeURIComponent("网页")}`, {
+      headers: { "accept-encoding": "gzip", "if-none-match": etag! },
+    });
+    assert.equal(notModified.status, 304);
+    assert.equal(await notModified.text(), "");
 
     for (const header of ["", "br", "gzip;q=0, *;q=1", "gzip;q=0.5, identity;q=1"]) {
       const response = await list(header);
@@ -220,6 +228,91 @@ test("HTTP accepts the configured public address and still rejects other origins
     assert.equal(await requestWithHost(address.port, "/api/health", "evil.example"), 400);
     assert.equal(await requestWithHost(address.port, "/api/items", "lab.example.ts.net", "https://evil.example"), 400);
     assert.equal(await requestWithHost(address.port, "/api/items", "lab.example.ts.net", "http://lab.example.ts.net"), 400);
+  } finally {
+    await server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("HTTP supports multipart binary upload, hash precheck, immutable versioned media and 304", async () => {
+  const root = mkdtempSync(join(tmpdir(), "taste-http-fast-"));
+  const server = createTasteHttpServer({ home: join(root, "runtime"), webRoot: join(root, "web") });
+  const address = await server.listen(0);
+  const base = `http://127.0.0.1:${address.port}`;
+  try {
+    const form = new FormData();
+    form.append("title", "极速导入组");
+    form.append("note", "二进制传输");
+    form.append("tags", JSON.stringify(["网页", "测试"]));
+    form.append("files", new Blob([PNG]), "参考图一.png");
+    form.append("files", new Blob([PNG_OTHER]), "参考图二.png");
+
+    const key = "22345678-1234-1234-1234-123456789abc";
+    const uploaded = await fetch(`${base}/api/import/uploads`, {
+      method: "POST",
+      headers: { "idempotency-key": key },
+      body: form,
+    });
+    assert.equal(uploaded.status, 201);
+    assert.equal(uploaded.headers.get("idempotency-key"), key);
+    const body = await uploaded.json() as {
+      item: {
+        id: string;
+        title: string;
+        note: string;
+        tags: string[];
+        assets: Array<{ id: string; name: string; sha256: string; thumbUrl: string; previewUrl: string; originalUrl: string; thumbhash: string | null }>;
+      };
+    };
+    assert.equal(body.item.title, "极速导入组");
+    assert.equal(body.item.note, "二进制传输");
+    assert.deepEqual(body.item.tags, ["测试", "网页"]);
+    assert.equal(body.item.assets.length, 2);
+    const [first] = body.item.assets;
+    assert.ok(first.thumbhash && first.thumbhash.length > 0);
+
+    // 同一幂等编号重放 multipart 返回原回执，不报错重复。
+    const retryForm = new FormData();
+    retryForm.append("title", "极速导入组");
+    retryForm.append("note", "二进制传输");
+    retryForm.append("tags", JSON.stringify(["网页", "测试"]));
+    retryForm.append("files", new Blob([PNG]), "参考图一.png");
+    retryForm.append("files", new Blob([PNG_OTHER]), "参考图二.png");
+    const replay = await fetch(`${base}/api/import/uploads`, {
+      method: "POST",
+      headers: { "idempotency-key": key },
+      body: retryForm,
+    });
+    assert.equal(replay.status, 201);
+    assert.deepEqual(await replay.json(), body);
+
+    // 哈希预检可精确返回已存在素材，未知哈希不命中。
+    const check = await fetch(`${base}/api/assets/check-hashes`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ hashes: [first.sha256, "0".repeat(64)] }),
+    });
+    assert.equal(check.status, 200);
+    const checked = await check.json() as { duplicates: Array<{ sha256: string; assetId: string }> };
+    assert.equal(checked.duplicates.length, 1);
+    assert.equal(checked.duplicates[0].assetId, first.id);
+
+    // 带版本指纹的 thumb/preview/original 返回 immutable 永久缓存，不带 ?v= 仍返回 1 小时 + ETag，且支持 304。
+    for (const url of [first.thumbUrl, first.previewUrl, first.originalUrl]) {
+      const res = await fetch(`${base}${url}`);
+      assert.equal(res.status, 200, url);
+      assert.equal(res.headers.get("cache-control"), "private, max-age=31536000, immutable", url);
+      const etag = res.headers.get("etag")!;
+      assert.ok(etag);
+      assert.ok((await res.arrayBuffer()).byteLength > 0, url);
+      const hit304 = await fetch(`${base}${url}`, { headers: { "if-none-match": etag } });
+      assert.equal(hit304.status, 304, url);
+      await hit304.arrayBuffer();
+    }
+    const unversioned = await fetch(`${base}/media/${first.id}/thumb`);
+    assert.equal(unversioned.status, 200);
+    assert.equal(unversioned.headers.get("cache-control"), "private, max-age=3600");
+    await unversioned.arrayBuffer();
   } finally {
     await server.close();
     rmSync(root, { recursive: true, force: true });

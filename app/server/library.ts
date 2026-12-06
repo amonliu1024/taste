@@ -12,13 +12,25 @@ import {
 } from "node:fs";
 import { basename, dirname, extname, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { convertToJpeg, createPreview, createWebsitePreview, detectContentCrop, readImageDimensions, type CropBox } from "./preview.js";
+import {
+  computeThumbHash,
+  convertToJpeg,
+  createHtmlPreview,
+  createWebsitePreview,
+  detectContentCrop,
+  processImage,
+  readImageDimensions,
+  THUMB_CAP,
+  type CropBox,
+} from "./preview.js";
+import sharp from "sharp";
 import { HttpError } from "./auth.js";
 import { normalizeWebsite, resolveWebsite } from "./capture-network.js";
 import { ensureRuntime, getRuntimePaths, type RuntimePaths } from "./runtime.js";
 
 // 画布尺寸上限：双击还原原始尺寸时，长边上万像素的原图也要能完整落到画布上。
 const MAX_CANVAS_SIZE = 12000;
+const IMAGE_CONCURRENCY = 4;
 
 const CURRENT_SCHEMA = `
       CREATE TABLE IF NOT EXISTS request_receipts (
@@ -48,6 +60,8 @@ const CURRENT_SCHEMA = `
         state TEXT NOT NULL CHECK (state IN ('active', 'staged', 'trash')) DEFAULT 'active',
         storage_path TEXT NOT NULL,
         preview_path TEXT,
+        thumb_path TEXT,
+        thumbhash TEXT,
         size INTEGER NOT NULL,
         sha256 TEXT NOT NULL UNIQUE,
         width INTEGER,
@@ -85,6 +99,7 @@ const CURRENT_SCHEMA = `
 export type AssetKind = "image" | "html";
 export type AssetState = "active" | "staged" | "trash";
 export type ItemState = "active" | "trash";
+export type MediaVariant = "original" | "preview" | "thumb";
 
 export interface AssetRecord {
   id: string;
@@ -104,10 +119,12 @@ export interface AssetRecord {
   canvasWidth: number;
   canvasHeight: number;
   hasPreview: boolean;
+  thumbhash: string | null;
   createdAt: string;
   updatedAt: string;
   originalUrl: string;
   previewUrl: string;
+  thumbUrl: string;
   htmlUrl: string | null;
 }
 
@@ -146,18 +163,20 @@ const DEFAULT_FORMS: Array<[string, string]> = [
   ["工业设计", "硬件、实体产品设计"],
 ];
 
-interface ImportSource {
+export interface ImportSource {
   path: string;
   name: string;
+  sha256?: string;
+  moveFromIncoming?: boolean;
 }
 
-interface MutationRequest {
+export interface MutationRequest {
   key: string | string[] | undefined;
   client: string;
   digest: string;
 }
 
-interface MutationResult {
+export interface MutationResult {
   status: number;
   body: unknown;
 }
@@ -184,9 +203,12 @@ interface PreparedAsset {
   size: number;
   incomingFile: string;
   incomingPreview: string | null;
+  incomingThumb: string | null;
   finalDir: string;
   finalFile: string;
   finalPreview: string | null;
+  finalThumb: string | null;
+  thumbhash: string | null;
   width: number | null;
   height: number | null;
   crop: CropBox | null;
@@ -225,6 +247,37 @@ function sha256(path: string): string {
 
 function normalizeTags(tags: string[]): string[] {
   return [...new Set(tags.map((tag) => tag.trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh-CN"));
+}
+
+function mediaVersion(row: DbRow, variant: MediaVariant): string {
+  const shortHash = String(row.sha256 ?? "").slice(0, 12);
+  if (variant === "original") return `o-${shortHash}`;
+  if (variant === "preview") return row.preview_path ? `p2-${shortHash}` : `o-${shortHash}`;
+  if (row.thumb_path) return `t2-${shortHash}`;
+  if (row.preview_path) return `p2-${shortHash}`;
+  return `o-${shortHash}`;
+}
+
+async function mapConcurrent<T, R>(items: T[], concurrency: number, worker: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await worker(items[index], index);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+function cleanupPreparedIncoming(assets: PreparedAsset[]): void {
+  for (const asset of assets) {
+    rmSync(asset.incomingFile, { force: true });
+    if (asset.incomingPreview) rmSync(asset.incomingPreview, { force: true });
+    if (asset.incomingThumb) rmSync(asset.incomingThumb, { force: true });
+  }
 }
 
 export class LibraryStore {
@@ -290,10 +343,14 @@ export class LibraryStore {
     this.db.exec(CURRENT_SCHEMA);
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const columns = this.db.prepare("PRAGMA table_info(items)").all();
-      if (!columns.some((column) => column.name === "url")) this.db.exec("ALTER TABLE items ADD COLUMN url TEXT");
-      if (!columns.some((column) => column.name === "capture_asset_id")) this.db.exec("ALTER TABLE items ADD COLUMN capture_asset_id TEXT");
+      const itemColumns = this.db.prepare("PRAGMA table_info(items)").all();
+      if (!itemColumns.some((column) => column.name === "url")) this.db.exec("ALTER TABLE items ADD COLUMN url TEXT");
+      if (!itemColumns.some((column) => column.name === "capture_asset_id")) this.db.exec("ALTER TABLE items ADD COLUMN capture_asset_id TEXT");
       this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_items_active_url ON items(url) WHERE state = 'active' AND url IS NOT NULL");
+
+      const assetColumns = this.db.prepare("PRAGMA table_info(assets)").all();
+      if (!assetColumns.some((column) => column.name === "thumb_path")) this.db.exec("ALTER TABLE assets ADD COLUMN thumb_path TEXT");
+      if (!assetColumns.some((column) => column.name === "thumbhash")) this.db.exec("ALTER TABLE assets ADD COLUMN thumbhash TEXT");
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -322,13 +379,29 @@ export class LibraryStore {
         AND (? = '' OR lower(i.title) LIKE ? OR lower(i.note) LIKE ? OR lower(it.tag_name) LIKE ? OR lower(i.url) LIKE ?)
       ORDER BY i.sort_order DESC, i.updated_at DESC
     `).all(state, needle, `%${needle}%`, `%${needle}%`, `%${needle}%`, `%${needle}%`) as DbRow[];
-    return rows.map((row) => this.hydrateItem(row));
+    return this.hydrateItems(rows);
   }
 
   getItem(id: string): ItemRecord {
     const row = this.db.prepare("SELECT * FROM items WHERE id = ?").get(id) as DbRow | undefined;
     if (!row) throw new Error("内容组不存在。 ");
-    return this.hydrateItem(row);
+    return this.hydrateItems([row])[0];
+  }
+
+  // 客户端上传前预检去重：单次批量查库，重复文件 0 字节拦截。
+  findDuplicateHashes(hashes: string[]): Array<{ sha256: string; assetId: string; name: string }> {
+    const unique = [...new Set(hashes.map((hash) => hash.trim().toLowerCase()).filter((hash) => /^[0-9a-f]{64}$/.test(hash)))];
+    if (unique.length === 0) return [];
+    const results: Array<{ sha256: string; assetId: string; name: string }> = [];
+    for (let offset = 0; offset < unique.length; offset += 500) {
+      const batch = unique.slice(offset, offset + 500);
+      const placeholders = batch.map(() => "?").join(", ");
+      const rows = this.db.prepare(`SELECT id, sha256, name FROM assets WHERE sha256 IN (${placeholders})`).all(...batch) as DbRow[];
+      for (const row of rows) {
+        results.push({ sha256: String(row.sha256), assetId: String(row.id), name: String(row.name) });
+      }
+    }
+    return results;
   }
 
   // 当前内容组正在使用的标签及使用次数，供 Agent 导入时复用既有词汇。
@@ -381,21 +454,39 @@ export class LibraryStore {
     };
   }
 
-  importUploads(files: Array<{ name: string; data: string }>, options: { title?: string; note?: string; tags?: string[]; itemId?: string } = {}): ItemRecord {
+  // 兼容 JSON Base64 上传入口（供旧客户端与直接调用 store 的测试复用）。
+  async importUploads(
+    files: Array<{ name: string; data: string }>,
+    options: { title?: string; note?: string; tags?: string[]; itemId?: string } = {},
+  ): Promise<ItemRecord> {
     if (files.length === 0) throw new Error("至少需要一个文件。 ");
     const uploadDir = join(this.paths.incoming, `upload-${randomUUID()}`);
     mkdirSync(uploadDir, { recursive: true, mode: 0o700 });
     try {
-      const sources = files.map((file, index) => {
+      const sources: ImportSource[] = files.map((file, index) => {
         const name = cleanName(file.name);
         const path = join(uploadDir, `${index}-${name}`);
-        writeFileSync(path, Buffer.from(file.data, "base64"), { mode: 0o600 });
-        return { path, name };
+        const buffer = Buffer.from(file.data, "base64");
+        const hash = createHash("sha256").update(buffer).digest("hex");
+        writeFileSync(path, buffer, { mode: 0o600 });
+        return { path, name, sha256: hash, moveFromIncoming: true };
       });
-      return this.importSources(sources, options);
+      const result = await this.importSourcesAsync(sources, options);
+      return result.body.item;
     } finally {
       rmSync(uploadDir, { recursive: true, force: true });
     }
+  }
+
+  // HTTP 路由的统一异步导入入口（支持 multipart 二进制落盘文件与 JSON 落盘文件，事务前先查回执、先去重、异步并发处理图片）。
+  async importUploadsWithReceipt(
+    sources: ImportSource[],
+    options: { title?: string; note?: string; tags?: string[]; itemId?: string },
+    request: MutationRequest,
+  ): Promise<MutationResult> {
+    const receipt = this.requestReceipt(request);
+    if (receipt) return receipt;
+    return this.importSourcesAsync(sources, options, request);
   }
 
   createItem(title = "", note = "", tags: string[] = []): ItemRecord {
@@ -460,9 +551,9 @@ export class LibraryStore {
     if (receipt) return receipt;
     const url = normalizeWebsite(input);
     this.assertUniqueUrl(url);
-    return this.captureLink(url, request, 201, (source, pageTitle, hostname) => {
+    return this.captureLink(url, request, 201, (prepared, duplicateAssetId, pageTitle, hostname) => {
       const item = this.insertItem(fields.title?.trim() || pageTitle || hostname, fields.note ?? "", fields.tags ?? [], url);
-      return this.applyCapture(item, source);
+      return this.applyCapture(item, prepared, duplicateAssetId);
     });
   }
 
@@ -471,53 +562,78 @@ export class LibraryStore {
     if (receipt) return receipt;
     const item = this.getItem(id);
     if (!item.url || item.state !== "active") throw new HttpError(400, "只能重新截图活跃的网站收藏。");
-    return this.captureLink(item.url, request, 200, (source) => {
+    return this.captureLink(item.url, request, 200, (prepared, duplicateAssetId) => {
       const current = this.getItem(id);
       if (current.state !== "active" || current.url !== item.url) {
         throw new HttpError(409, "截图期间网址或内容组状态有变化，请重新截图。");
       }
-      return this.applyCapture(current, source);
+      return this.applyCapture(current, prepared, duplicateAssetId);
     });
   }
 
-  private async captureLink(url: string, request: MutationRequest, status: number,
-    apply: (source: ImportSource | null, title: string, hostname: string) => unknown): Promise<MutationResult> {
+  private async captureLink(
+    url: string,
+    request: MutationRequest,
+    status: number,
+    apply: (prepared: PreparedAsset | null, duplicateAssetId: string | null, title: string, hostname: string) => unknown,
+  ): Promise<MutationResult> {
     const target = new URL(url);
     const address = await resolveWebsite(target);
     const directory = mkdtempSync(join(this.paths.incoming, "capture-"));
     const name = cleanName(`${target.hostname}-首屏.png`);
     const path = join(directory, name);
+    let prepared: PreparedAsset | null = null;
     try {
       const capture = address ? await createWebsitePreview(target, address, directory, path) : null;
+      let duplicateAssetId: string | null = null;
+      if (capture) {
+        const hash = sha256(path);
+        const existing = this.db.prepare("SELECT id FROM assets WHERE sha256 = ?").get(hash) as DbRow | undefined;
+        if (existing) {
+          duplicateAssetId = String(existing.id);
+        } else {
+          // 网页四周的留白是设计的一部分，网站截图保持完整首屏，跳过自动去边。
+          prepared = await this.prepareAssetAsync({ path, name, sha256: hash, moveFromIncoming: true }, 0, { skipCrop: true });
+        }
+      }
       return this.executeRequest(request.key, request.client, request.digest, () => ({
-        status, body: apply(capture ? { path, name } : null, capture?.title ?? "", target.hostname),
+        status, body: apply(prepared, duplicateAssetId, capture?.title ?? "", target.hostname),
       }), true);
     } finally {
+      if (prepared) cleanupPreparedIncoming([prepared]);
       rmSync(directory, { recursive: true, force: true });
     }
   }
 
-  private applyCapture(item: ItemRecord, source: ImportSource | null): { item: ItemRecord; warning?: string } {
-    if (!source) return { item, warning: "网站截图失败，可稍后重新截图或手动添加截图。" };
+  private applyCapture(item: ItemRecord, prepared: PreparedAsset | null, precheckedDuplicateId: string | null): { item: ItemRecord; warning?: string } {
+    if (!prepared && !precheckedDuplicateId) {
+      return { item, warning: "网站截图失败，可稍后重新截图或手动添加截图。" };
+    }
     const previousId = this.db.prepare("SELECT capture_asset_id FROM items WHERE id = ?").get(item.id)?.capture_asset_id;
     const previous = item.assets.find((asset) => asset.id === previousId);
     let capture: AssetRecord;
     let importedNew = false;
-    try {
-      const imported = this.importSources([source], { itemId: item.id });
-      const added = imported.assets.find((asset) => !item.assets.some((existing) => existing.id === asset.id));
-      if (!added) throw new Error("截图导入后找不到素材。");
-      // 网页四周的留白是设计的一部分，网站截图保持完整首屏；自动去边只服务手动截图。
-      capture = this.setAssetCrop(added.id, false);
-      importedNew = true;
-    } catch (error) {
-      if (!(error instanceof DuplicateAssetError)) throw error;
-      const duplicate = this.getAsset(error.assetId);
+
+    const existingId = precheckedDuplicateId ?? (prepared
+      ? (this.db.prepare("SELECT id FROM assets WHERE sha256 = ?").get(prepared.sha256) as DbRow | undefined)?.id
+      : undefined);
+
+    if (existingId) {
+      const duplicate = this.getAsset(String(existingId));
       if (duplicate.itemId !== item.id && !(duplicate.state === "trash" && duplicate.previousItemId === item.id)) {
         return { item, warning: `网站截图与库中的素材相同，未保存第二份（素材 ${duplicate.id}）。` };
       }
       capture = duplicate.state === "trash" ? this.restoreAsset(duplicate.id) : duplicate;
+    } else if (prepared) {
+      const imported = this.commitPreparedAssets([prepared], { itemId: item.id, cropDisabled: true });
+      const added = imported.assets.find((asset) => asset.id === prepared.id);
+      if (!added) throw new Error("截图导入后找不到素材。");
+      capture = added;
+      importedNew = true;
+    } else {
+      return { item, warning: "网站截图失败，可稍后重新截图或手动添加截图。" };
     }
+
     if (previous && previous.id === capture.id) {
       return { item: this.getItem(item.id), warning: "新截图与当前首屏截图完全相同，未作改动。" };
     }
@@ -619,55 +735,151 @@ export class LibraryStore {
 
   // 自动去边的唯一写入口：enabled 时重新检测并保存裁切框，否则记住用户选择显示原图。
   // 显示比例变化后保持画布宽度与位置，只按新比例修正高度，避免图片在画布上被拉伸或留白。
-  setAssetCrop(assetId: string, enabled: boolean): AssetRecord {
+  async setAssetCrop(assetId: string, enabled: boolean, request?: MutationRequest): Promise<AssetRecord> {
+    if (request) {
+      const receipt = this.requestReceipt(request);
+      if (receipt) return (receipt.body as { asset: AssetRecord }).asset;
+    }
     const asset = this.getAsset(assetId);
     if (asset.kind !== "image") throw new Error("只有图片素材可以自动去边。 ");
-    const row = this.db.prepare("SELECT storage_path FROM assets WHERE id = ?").get(assetId) as DbRow;
+    const row = this.db.prepare("SELECT storage_path, thumb_path FROM assets WHERE id = ?").get(assetId) as DbRow;
+    const source = this.absolute(row.storage_path);
     const dimensions = asset.width && asset.height ? { width: asset.width, height: asset.height } : null;
-    const crop = enabled ? detectContentCrop(this.absolute(row.storage_path), dimensions, join(this.paths.incoming, `${assetId}-crop`)) : null;
-    const display = crop ?? dimensions;
-    const canvasHeight = display
-      ? Math.max(90, Math.min(MAX_CANVAS_SIZE, asset.canvasWidth * display.height / display.width))
-      : asset.canvasHeight;
-    this.db.prepare(`
-      UPDATE assets SET crop_x = ?, crop_y = ?, crop_width = ?, crop_height = ?, crop_disabled = ?, canvas_height = ?, updated_at = ? WHERE id = ?
-    `).run(crop?.x ?? null, crop?.y ?? null, crop?.width ?? null, crop?.height ?? null, enabled ? 0 : 1, canvasHeight, now(), assetId);
-    return this.getAsset(assetId);
+    const crop = enabled ? await detectContentCrop(source, dimensions) : null;
+    const thumbSource = !crop && row.thumb_path && existsSync(this.absolute(row.thumb_path))
+      ? this.absolute(row.thumb_path)
+      : source;
+    const thumbhash = await computeThumbHash(thumbSource, crop, dimensions);
+
+    const write = () => {
+      const latest = this.getAsset(assetId);
+      const display = crop ?? dimensions;
+      const canvasHeight = display
+        ? Math.max(90, Math.min(MAX_CANVAS_SIZE, latest.canvasWidth * display.height / display.width))
+        : latest.canvasHeight;
+      this.db.prepare(`
+        UPDATE assets SET crop_x = ?, crop_y = ?, crop_width = ?, crop_height = ?, crop_disabled = ?, thumbhash = ?, canvas_height = ?, updated_at = ? WHERE id = ?
+      `).run(crop?.x ?? null, crop?.y ?? null, crop?.width ?? null, crop?.height ?? null, enabled ? 0 : 1, thumbhash, canvasHeight, now(), assetId);
+      return this.getAsset(assetId);
+    };
+
+    if (request) {
+      const result = this.executeRequest(request.key, request.client, request.digest, () => ({
+        status: 200,
+        body: { asset: write() },
+      }));
+      return (result.body as { asset: AssetRecord }).asset;
+    }
+    return write();
   }
 
-  // 为未被用户关闭去边的图片重新检测裁切框，供 regeneratePreviews 批量补算。
-  // 用当前预览生成逻辑重建全部活跃图片素材的预览，顺手补回缺失的尺寸，再统一补算自动去边裁切框。
-  // HTML 素材的预览由 Chromium 截图生成，这里不动它们。
-  regeneratePreviews(): { total: number; regenerated: number; dimensionsBackfilled: number; failed: Array<{ id: string; reason: string }>; crops: { checked: number; cropped: number } } {
-    const rows = this.db.prepare("SELECT id, storage_path, preview_path, width, height FROM assets WHERE state = 'active' AND kind = 'image' ORDER BY created_at").all() as DbRow[];
+  // 用当前预览生成逻辑重建全部活跃素材的预览、缩略图与 ThumbHash，顺手补回缺失的尺寸与自动去边裁切框。
+  async regeneratePreviews(): Promise<{
+    total: number;
+    regenerated: number;
+    dimensionsBackfilled: number;
+    failed: Array<{ id: string; reason: string }>;
+    crops: { checked: number; cropped: number };
+  }> {
+    const imageRows = this.db.prepare(
+      "SELECT id, storage_path, preview_path, thumb_path, width, height, crop_disabled FROM assets WHERE state != 'trash' AND kind = 'image' ORDER BY created_at",
+    ).all() as DbRow[];
     let regenerated = 0;
     let dimensionsBackfilled = 0;
+    let cropsChecked = 0;
+    let cropsCropped = 0;
     const failed: Array<{ id: string; reason: string }> = [];
-    for (const row of rows) {
+
+    await mapConcurrent(imageRows, IMAGE_CONCURRENCY, async (row) => {
       const id = String(row.id);
       const source = this.absolute(row.storage_path);
-      if (!existsSync(source)) { failed.push({ id, reason: "原文件缺失" }); continue; }
-      const dimensions = row.width && row.height ? { width: Number(row.width), height: Number(row.height) } : readImageDimensions(source);
-      // 缺尺寸的素材会被当成超大图压缩预览，也无法按需换原图，顺手补回来。
-      if (!(row.width && row.height) && dimensions) {
-        this.db.prepare("UPDATE assets SET width = ?, height = ? WHERE id = ?").run(dimensions.width, dimensions.height, id);
-        dimensionsBackfilled += 1;
+      if (!existsSync(source)) {
+        failed.push({ id, reason: "原文件缺失" });
+        return;
       }
-      const created = createPreview("image", source, join(this.paths.previews, id), dimensions);
-      if (!created) { failed.push({ id, reason: "预览生成失败" }); continue; }
-      const previous = row.preview_path ? this.absolute(row.preview_path) : null;
-      if (previous && previous !== created) rmSync(previous, { force: true });
-      if (previous !== created) this.db.prepare("UPDATE assets SET preview_path = ? WHERE id = ?").run(this.stored(created), id);
+      const existingDims = row.width && row.height ? { width: Number(row.width), height: Number(row.height) } : null;
+      const skipCrop = Number(row.crop_disabled) === 1;
+      const processed = await processImage(source, join(this.paths.previews, id), {
+        skipCrop,
+        dimensions: existingDims,
+      });
+      if (!processed.previewPath) {
+        failed.push({ id, reason: "预览生成失败" });
+        return;
+      }
+      const dimensions = existingDims ?? processed.dimensions;
+      if (!existingDims && dimensions) dimensionsBackfilled += 1;
+
+      const previousPreview = row.preview_path ? this.absolute(row.preview_path) : null;
+      if (previousPreview && previousPreview !== processed.previewPath) rmSync(previousPreview, { force: true });
+      const previousThumb = row.thumb_path ? this.absolute(row.thumb_path) : null;
+      if (previousThumb && previousThumb !== processed.thumbPath) rmSync(previousThumb, { force: true });
+
+      const currentAsset = this.getAsset(id);
+      const crop = skipCrop ? null : processed.crop;
+      const display = crop ?? dimensions;
+      const canvasHeight = display
+        ? Math.max(90, Math.min(MAX_CANVAS_SIZE, currentAsset.canvasWidth * display.height / display.width))
+        : currentAsset.canvasHeight;
+
+      this.db.prepare(`
+        UPDATE assets
+        SET width = ?, height = ?, preview_path = ?, thumb_path = ?, thumbhash = ?,
+            crop_x = ?, crop_y = ?, crop_width = ?, crop_height = ?, canvas_height = ?
+        WHERE id = ?
+      `).run(
+        dimensions?.width ?? null,
+        dimensions?.height ?? null,
+        this.stored(processed.previewPath),
+        processed.thumbPath ? this.stored(processed.thumbPath) : null,
+        processed.thumbhash,
+        crop?.x ?? null,
+        crop?.y ?? null,
+        crop?.width ?? null,
+        crop?.height ?? null,
+        canvasHeight,
+        id,
+      );
       regenerated += 1;
-    }
-    return { total: rows.length, regenerated, dimensionsBackfilled, failed, crops: this.refreshCrops() };
+      if (!skipCrop) {
+        cropsChecked += 1;
+        if (crop) cropsCropped += 1;
+      }
+    });
+
+    // 为已有截图的 HTML 素材补齐 640px WebP 缩略图与 ThumbHash（不重新跑 Chrome 截图）。
+    const htmlRows = this.db.prepare(
+      "SELECT id, preview_path, thumb_path FROM assets WHERE state != 'trash' AND kind = 'html' AND preview_path IS NOT NULL",
+    ).all() as DbRow[];
+    await mapConcurrent(htmlRows, IMAGE_CONCURRENCY, async (row) => {
+      const id = String(row.id);
+      const previewAbs = this.absolute(row.preview_path);
+      if (!existsSync(previewAbs)) return;
+      const thumbDestination = join(this.paths.previews, `${id}-thumb.webp`);
+      try {
+        await sharp(previewAbs).resize({ width: THUMB_CAP, height: THUMB_CAP, fit: "inside", withoutEnlargement: true }).webp({ quality: 75 }).toFile(thumbDestination);
+        const thumbhash = await computeThumbHash(thumbDestination, null, null);
+        this.db.prepare("UPDATE assets SET thumb_path = ?, thumbhash = ? WHERE id = ?")
+          .run(this.stored(thumbDestination), thumbhash, id);
+      } catch {
+        // HTML 缩略图补齐失败不影响既有预览。
+      }
+    });
+
+    return {
+      total: imageRows.length,
+      regenerated,
+      dimensionsBackfilled,
+      failed,
+      crops: { checked: cropsChecked, cropped: cropsCropped },
+    };
   }
 
-  refreshCrops(): { checked: number; cropped: number } {
+  async refreshCrops(): Promise<{ checked: number; cropped: number }> {
     const rows = this.db.prepare("SELECT id FROM assets WHERE kind = 'image' AND crop_disabled = 0 AND state != 'trash'").all() as DbRow[];
     let cropped = 0;
     for (const row of rows) {
-      if (this.setAssetCrop(String(row.id), true).crop) cropped += 1;
+      if ((await this.setAssetCrop(String(row.id), true)).crop) cropped += 1;
     }
     return { checked: rows.length, cropped };
   }
@@ -780,9 +992,14 @@ export class LibraryStore {
           moved.push({ from: storageDir, to: target });
         }
         if (row.preview_path && existsSync(this.absolute(row.preview_path))) {
-          const target = join(purgeDir, `${row.id}-preview.jpg`);
+          const target = join(purgeDir, `${row.id}-preview${extname(String(row.preview_path))}`);
           renameSync(this.absolute(row.preview_path), target);
           moved.push({ from: this.absolute(row.preview_path), to: target });
+        }
+        if (row.thumb_path && existsSync(this.absolute(row.thumb_path))) {
+          const target = join(purgeDir, `${row.id}-thumb${extname(String(row.thumb_path))}`);
+          renameSync(this.absolute(row.thumb_path), target);
+          moved.push({ from: this.absolute(row.thumb_path), to: target });
         }
       }
       this.db.exec("SAVEPOINT library_write");
@@ -819,12 +1036,19 @@ export class LibraryStore {
     return this.hydrateAsset(row);
   }
 
-  resolveAssetPath(id: string, variant: "original" | "preview"): { path: string; kind: AssetKind; name: string } {
+  resolveAssetPath(id: string, variant: MediaVariant): { path: string; kind: AssetKind; name: string; version: string } {
     const row = this.db.prepare("SELECT * FROM assets WHERE id = ?").get(id) as DbRow | undefined;
     if (!row) throw new Error("文件不存在。 ");
     const original = this.absolute(row.storage_path);
     const preview = row.preview_path ? this.absolute(row.preview_path) : original;
-    return { path: variant === "preview" ? preview : original, kind: String(row.kind) as AssetKind, name: String(row.name) };
+    const thumb = row.thumb_path ? this.absolute(row.thumb_path) : preview;
+    const path = variant === "thumb" ? thumb : variant === "preview" ? preview : original;
+    return {
+      path,
+      kind: String(row.kind) as AssetKind,
+      name: String(row.name),
+      version: mediaVersion(row, variant),
+    };
   }
 
   // 导出：返回选中活跃素材的原文件与下载用文件名，同名时依次加序号，不改动素材本身。
@@ -844,37 +1068,76 @@ export class LibraryStore {
     });
   }
 
-  private importSources(sources: ImportSource[], options: { title?: string; note?: string; tags?: string[]; itemId?: string }): ItemRecord {
+  // 事务外完成哈希去重与异步图片处理，事务内仅做原子落盘与写库，彻底释放 Node 事件循环。
+  private async importSourcesAsync(
+    sources: ImportSource[],
+    options: { title?: string; note?: string; tags?: string[]; itemId?: string },
+    request?: MutationRequest,
+  ): Promise<{ status: number; body: { item: ItemRecord } }> {
+    if (sources.length === 0) throw new Error("至少需要一个文件。 ");
+    if (options.itemId) {
+      const existingItem = this.getItem(options.itemId);
+      if (existingItem.state !== "active") throw new Error("目标内容组不可用。 ");
+    }
+
+    // 先做格式校验、哈希计算与去重检查，命中重复直接拒绝，不做任何图片转码。
+    const hashes = new Set<string>();
+    const normalized = sources.map((source) => {
+      const name = cleanName(source.name);
+      kindFor(name);
+      const fileHash = source.sha256 ?? sha256(source.path);
+      if (hashes.has(fileHash)) throw new Error(`本次导入包含重复文件：${name}`);
+      hashes.add(fileHash);
+      const duplicate = this.db.prepare("SELECT id FROM assets WHERE sha256 = ?").get(fileHash);
+      if (duplicate) throw new DuplicateAssetError(name, String(duplicate.id));
+      return { ...source, name, sha256: fileHash };
+    });
+
+    let prepared: PreparedAsset[] = [];
+    try {
+      prepared = await mapConcurrent(normalized, IMAGE_CONCURRENCY, (source, index) => this.prepareAssetAsync(source, index));
+      const commit = (): { status: number; body: { item: ItemRecord } } => ({
+        status: 201,
+        body: { item: this.commitPreparedAssets(prepared, options) },
+      });
+      if (request) {
+        return this.executeRequest(request.key, request.client, request.digest, commit, true) as { status: number; body: { item: ItemRecord } };
+      }
+      return this.executeRequest(undefined, "local", "", commit, true) as { status: number; body: { item: ItemRecord } };
+    } finally {
+      // 提交成功后 incomingFile/incomingPreview/incomingThumb 已被 rename 走；
+      // 失败或命中已有幂等回执时，这里会清掉未落库的临时文件。
+      cleanupPreparedIncoming(prepared);
+    }
+  }
+
+  private commitPreparedAssets(
+    prepared: PreparedAsset[],
+    options: { title?: string; note?: string; tags?: string[]; itemId?: string; cropDisabled?: boolean },
+  ): ItemRecord {
     const existingItem = options.itemId ? this.getItem(options.itemId) : null;
     if (existingItem && existingItem.state !== "active") throw new Error("目标内容组不可用。 ");
+
+    // 事务内再核一次哈希唯一性，防并发请求竞态。
+    const hashes = new Set<string>();
+    for (const asset of prepared) {
+      if (hashes.has(asset.sha256)) throw new Error(`本次导入包含重复文件：${asset.source.name}`);
+      hashes.add(asset.sha256);
+      const duplicate = this.db.prepare("SELECT id FROM assets WHERE sha256 = ?").get(asset.sha256);
+      if (duplicate) throw new DuplicateAssetError(asset.source.name, String(duplicate.id));
+    }
+
     const positionOffset = existingItem?.assets.length ?? 0;
     const positioned: Array<{ x: number; y: number }> = [...(existingItem?.assets ?? [])];
-    const prepared: PreparedAsset[] = [];
-    try {
-      sources.forEach((source, index) => {
-        const asset = this.prepareAsset(source, index + positionOffset);
-        const position = nextUnusedPosition(positioned, index + positionOffset);
-        asset.x = position.x;
-        asset.y = position.y;
-        positioned.push(asset);
-        prepared.push(asset);
-      });
-      const hashes = new Set<string>();
-      for (const asset of prepared) {
-        if (hashes.has(asset.sha256)) throw new Error(`本次导入包含重复文件：${asset.source.name}`);
-        hashes.add(asset.sha256);
-        const duplicate = this.db.prepare("SELECT id FROM assets WHERE sha256 = ?").get(asset.sha256);
-        if (duplicate) throw new DuplicateAssetError(asset.source.name, String(duplicate.id));
-      }
-    } catch (error) {
-      for (const asset of prepared) {
-        rmSync(asset.incomingFile, { force: true });
-        if (asset.incomingPreview) rmSync(asset.incomingPreview, { force: true });
-      }
-      throw error;
+    for (let index = 0; index < prepared.length; index += 1) {
+      const position = nextUnusedPosition(positioned, index + positionOffset);
+      prepared[index].x = position.x;
+      prepared[index].y = position.y;
+      positioned.push(position);
     }
 
     const itemId = options.itemId ?? randomUUID();
+    const cropDisabled = options.cropDisabled ? 1 : 0;
     try {
       this.db.exec("SAVEPOINT library_write");
       try {
@@ -889,16 +1152,37 @@ export class LibraryStore {
           mkdirSync(asset.finalDir, { recursive: true, mode: 0o700 });
           renameSync(asset.incomingFile, asset.finalFile);
           if (asset.incomingPreview && asset.finalPreview) renameSync(asset.incomingPreview, asset.finalPreview);
+          if (asset.incomingThumb && asset.finalThumb) renameSync(asset.incomingThumb, asset.finalThumb);
           this.db.prepare(`
             INSERT INTO assets (
-              id, item_id, previous_item_id, name, kind, state, storage_path, preview_path,
-              size, sha256, width, height, crop_x, crop_y, crop_width, crop_height, x, y, canvas_width, canvas_height, created_at, updated_at
-            ) VALUES (?, ?, NULL, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              id, item_id, previous_item_id, name, kind, state, storage_path, preview_path, thumb_path, thumbhash,
+              size, sha256, width, height, crop_x, crop_y, crop_width, crop_height, crop_disabled,
+              x, y, canvas_width, canvas_height, created_at, updated_at
+            ) VALUES (?, ?, NULL, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `).run(
-            asset.id, itemId, asset.source.name, asset.kind, this.stored(asset.finalFile), asset.finalPreview ? this.stored(asset.finalPreview) : null,
-            asset.size, asset.sha256, asset.width, asset.height,
-            asset.crop?.x ?? null, asset.crop?.y ?? null, asset.crop?.width ?? null, asset.crop?.height ?? null, asset.x, asset.y,
-            asset.canvasWidth, asset.canvasHeight, timestamp, timestamp,
+            asset.id,
+            itemId,
+            asset.source.name,
+            asset.kind,
+            this.stored(asset.finalFile),
+            asset.finalPreview ? this.stored(asset.finalPreview) : null,
+            asset.finalThumb ? this.stored(asset.finalThumb) : null,
+            asset.thumbhash,
+            asset.size,
+            asset.sha256,
+            asset.width,
+            asset.height,
+            asset.crop?.x ?? null,
+            asset.crop?.y ?? null,
+            asset.crop?.width ?? null,
+            asset.crop?.height ?? null,
+            cropDisabled,
+            asset.x,
+            asset.y,
+            asset.canvasWidth,
+            asset.canvasHeight,
+            timestamp,
+            timestamp,
           );
         }
         this.touchItem(itemId);
@@ -911,47 +1195,79 @@ export class LibraryStore {
       for (const asset of prepared) {
         rmSync(asset.finalDir, { recursive: true, force: true });
         if (asset.finalPreview) rmSync(asset.finalPreview, { force: true });
-        rmSync(asset.incomingFile, { force: true });
-        if (asset.incomingPreview) rmSync(asset.incomingPreview, { force: true });
+        if (asset.finalThumb) rmSync(asset.finalThumb, { force: true });
       }
       throw error;
     }
-    if (this.effects) this.effects.rollback.push(() => {
-      for (const asset of prepared) {
-        rmSync(asset.finalDir, { recursive: true, force: true });
-        if (asset.finalPreview) rmSync(asset.finalPreview, { force: true });
-      }
-    });
+    if (this.effects) {
+      this.effects.rollback.push(() => {
+        for (const asset of prepared) {
+          rmSync(asset.finalDir, { recursive: true, force: true });
+          if (asset.finalPreview) rmSync(asset.finalPreview, { force: true });
+          if (asset.finalThumb) rmSync(asset.finalThumb, { force: true });
+        }
+      });
+    }
     return this.getItem(itemId);
   }
 
-  private prepareAsset(source: ImportSource, index: number): PreparedAsset {
+  private async prepareAssetAsync(
+    source: ImportSource,
+    index: number,
+    options: { skipCrop?: boolean } = {},
+  ): Promise<PreparedAsset> {
     const id = randomUUID();
     const kind = kindFor(source.name);
     let incomingFile = join(this.paths.incoming, `${id}-${source.name}`);
-    copyFileSync(source.path, incomingFile);
-    const sourceHash = sha256(source.path);
-    if (sha256(incomingFile) !== sourceHash) {
-      rmSync(incomingFile, { force: true });
-      throw new Error(`复制校验失败：${source.name}`);
+    const sourceHash = source.sha256 ?? sha256(source.path);
+    if (source.moveFromIncoming) {
+      renameSync(source.path, incomingFile);
+    } else {
+      copyFileSync(source.path, incomingFile);
     }
+
     let storedName = source.name;
-    if (CONVERT_EXTENSIONS.has(extname(source.name).toLowerCase())) {
-      storedName = `${basename(source.name, extname(source.name))}.jpg`;
-      const converted = join(this.paths.incoming, `${id}-${storedName}`);
-      const ok = convertToJpeg(incomingFile, converted);
+    let incomingPreview: string | null = null;
+    let incomingThumb: string | null = null;
+    let thumbhash: string | null = null;
+    let dimensions: { width: number; height: number } | null = null;
+    let crop: CropBox | null = null;
+
+    try {
+      if (CONVERT_EXTENSIONS.has(extname(source.name).toLowerCase())) {
+        storedName = `${basename(source.name, extname(source.name))}.jpg`;
+        const converted = join(this.paths.incoming, `${id}-${storedName}`);
+        const ok = await convertToJpeg(incomingFile, converted);
+        rmSync(incomingFile, { force: true });
+        if (!ok) throw new Error(`图片格式转换失败：${source.name}`);
+        incomingFile = converted;
+      }
+
+      const previewBase = join(this.paths.incoming, `${id}-preview`);
+      if (kind === "image") {
+        const processed = await processImage(incomingFile, previewBase, { skipCrop: options.skipCrop });
+        dimensions = processed.dimensions;
+        crop = processed.crop;
+        incomingPreview = processed.previewPath;
+        incomingThumb = processed.thumbPath;
+        thumbhash = processed.thumbhash;
+      } else {
+        dimensions = { width: 1440, height: 900 };
+        const html = await createHtmlPreview(incomingFile, previewBase);
+        incomingPreview = html.previewPath;
+        incomingThumb = html.thumbPath;
+        thumbhash = html.thumbhash;
+      }
+    } catch (error) {
       rmSync(incomingFile, { force: true });
-      if (!ok) throw new Error(`图片格式转换失败：${source.name}`);
-      incomingFile = converted;
+      if (incomingPreview) rmSync(incomingPreview, { force: true });
+      if (incomingThumb) rmSync(incomingThumb, { force: true });
+      throw error;
     }
-    const dimensions = kind === "image" ? readImageDimensions(incomingFile) : { width: 1440, height: 900 };
-    // 预览扩展名由 createPreview 决定：图片 .webp，HTML .jpg。
-    const previewBase = join(this.paths.incoming, `${id}-preview`);
-    const crop = kind === "image" ? detectContentCrop(incomingFile, dimensions, previewBase) : null;
+
     const canvasWidth = 420;
     const canvasHeight = canvasHeightFor(canvasWidth, crop ?? dimensions);
     const position = initialPosition(index);
-    const createdPreview = createPreview(kind, incomingFile, previewBase, dimensions);
     const finalDir = join(this.paths.files, id);
     return {
       id,
@@ -960,10 +1276,13 @@ export class LibraryStore {
       sha256: sourceHash,
       size: statSync(incomingFile).size,
       incomingFile,
-      incomingPreview: createdPreview,
+      incomingPreview,
+      incomingThumb,
       finalDir,
-      finalFile: join(finalDir, source.name),
-      finalPreview: createdPreview ? join(this.paths.previews, `${id}${extname(createdPreview)}`) : null,
+      finalFile: join(finalDir, storedName),
+      finalPreview: incomingPreview ? join(this.paths.previews, `${id}${extname(incomingPreview)}`) : null,
+      finalThumb: incomingThumb ? join(this.paths.previews, `${id}-thumb${extname(incomingThumb)}`) : null,
+      thumbhash,
       width: dimensions?.width ?? null,
       height: dimensions?.height ?? null,
       crop,
@@ -974,29 +1293,69 @@ export class LibraryStore {
     };
   }
 
-  private hydrateItem(row: DbRow): ItemRecord {
-    const id = String(row.id);
-    const tags = (this.db.prepare("SELECT tag_name FROM item_tags WHERE item_id = ? ORDER BY tag_name COLLATE NOCASE").all(id) as DbRow[])
-      .map((tag) => String(tag.tag_name));
-    const assets = (this.db.prepare("SELECT * FROM assets WHERE item_id = ? AND state = 'active' ORDER BY id IS NOT ?, created_at")
-      .all(id, typeof row.capture_asset_id === "string" ? row.capture_asset_id : null) as DbRow[])
-      .map((asset) => this.hydrateAsset(asset));
-    return {
-      id,
-      title: String(row.title || "未命名内容组"),
-      note: String(row.note),
-      url: row.url == null ? null : String(row.url),
-      tags,
-      state: String(row.state) as ItemState,
-      coverAssetId: assets[0]?.id ?? null,
-      assets,
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-    };
+  // 批量组装内容组（固定 3 条 SQL，消灭 N+1 查询）。
+  private hydrateItems(rows: DbRow[]): ItemRecord[] {
+    if (rows.length === 0) return [];
+    const itemIds = rows.map((row) => String(row.id));
+    const tagsByItem = new Map<string, string[]>();
+    const assetsByItem = new Map<string, AssetRecord[]>();
+
+    for (let offset = 0; offset < itemIds.length; offset += 500) {
+      const batch = itemIds.slice(offset, offset + 500);
+      const placeholders = batch.map(() => "?").join(", ");
+      const tagRows = this.db.prepare(
+        `SELECT item_id, tag_name FROM item_tags WHERE item_id IN (${placeholders}) ORDER BY tag_name COLLATE NOCASE`,
+      ).all(...batch) as DbRow[];
+      for (const row of tagRows) {
+        const key = String(row.item_id);
+        let list = tagsByItem.get(key);
+        if (!list) { list = []; tagsByItem.set(key, list); }
+        list.push(String(row.tag_name));
+      }
+
+      const assetRows = this.db.prepare(
+        `SELECT * FROM assets WHERE item_id IN (${placeholders}) AND state = 'active' ORDER BY created_at`,
+      ).all(...batch) as DbRow[];
+      for (const row of assetRows) {
+        const key = String(row.item_id);
+        let list = assetsByItem.get(key);
+        if (!list) { list = []; assetsByItem.set(key, list); }
+        list.push(this.hydrateAsset(row));
+      }
+    }
+
+    return rows.map((row) => {
+      const id = String(row.id);
+      const tags = tagsByItem.get(id) ?? [];
+      const assets = assetsByItem.get(id) ?? [];
+      const captureId = typeof row.capture_asset_id === "string" ? row.capture_asset_id : null;
+      if (captureId && assets.length > 1) {
+        const captureIndex = assets.findIndex((asset) => asset.id === captureId);
+        if (captureIndex > 0) {
+          const [capture] = assets.splice(captureIndex, 1);
+          assets.unshift(capture);
+        }
+      }
+      return {
+        id,
+        title: String(row.title || "未命名内容组"),
+        note: String(row.note),
+        url: row.url == null ? null : String(row.url),
+        tags,
+        state: String(row.state) as ItemState,
+        coverAssetId: assets[0]?.id ?? null,
+        assets,
+        createdAt: String(row.created_at),
+        updatedAt: String(row.updated_at),
+      };
+    });
   }
 
   private hydrateAsset(row: DbRow): AssetRecord {
     const id = String(row.id);
+    const originalVersion = mediaVersion(row, "original");
+    const previewVersion = mediaVersion(row, "preview");
+    const thumbVersion = mediaVersion(row, "thumb");
     return {
       id,
       itemId: row.item_id ? String(row.item_id) : null,
@@ -1016,10 +1375,12 @@ export class LibraryStore {
       canvasWidth: Number(row.canvas_width),
       canvasHeight: Number(row.canvas_height),
       hasPreview: Boolean(row.preview_path),
+      thumbhash: row.thumbhash == null ? null : String(row.thumbhash),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
-      originalUrl: `/media/${id}/original`,
-      previewUrl: `/media/${id}/preview`,
+      originalUrl: `/media/${id}/original?v=${originalVersion}`,
+      previewUrl: `/media/${id}/preview?v=${previewVersion}`,
+      thumbUrl: `/media/${id}/thumb?v=${thumbVersion}`,
       htmlUrl: String(row.kind) === "html" ? `/html/${id}` : null,
     };
   }
@@ -1045,7 +1406,6 @@ export class LibraryStore {
     const count = this.db.prepare("SELECT count(*) AS count FROM assets WHERE item_id = ? AND state = 'active'").get(id) as DbRow;
     if (Number(count.count) === 0) this.db.prepare("DELETE FROM items WHERE id = ? AND url IS NULL").run(id);
   }
-
 }
 
 // 新素材默认 420 宽，高度随显示比例（有裁切时按裁切后的比例）。

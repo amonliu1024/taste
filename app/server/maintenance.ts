@@ -6,5 +6,5 @@ if (process.argv[2] !== "regenerate-previews" || !process.env.TASTE_HOME) {
   process.exit(1);
 }
 const store = new LibraryStore();
-try { console.log(JSON.stringify(store.regeneratePreviews(), null, 2)); }
+try { console.log(JSON.stringify(await store.regeneratePreviews(), null, 2)); }
 finally { store.close(); }

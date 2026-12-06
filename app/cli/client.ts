@@ -47,18 +47,29 @@ export function describe(config: ClientConfig) {
   return { url: config.url, config: config.path, sources: config.sources, credentialReady: Boolean(config.token) };
 }
 
-export async function request(config: ClientConfig, path: string, options: RequestInit = {}, requestId?: string): Promise<Record<string, unknown>> {
-  const write = !["GET", "HEAD"].includes(options.method ?? "GET");
+export async function request(
+  config: ClientConfig,
+  path: string,
+  options: RequestInit & { readOnly?: boolean } = {},
+  requestId?: string,
+): Promise<Record<string, unknown>> {
+  const { readOnly, ...fetchOptions } = options;
+  const write = !readOnly && !["GET", "HEAD"].includes(fetchOptions.method ?? "GET");
   const id = write ? requestId ?? randomUUID() : undefined;
+  const isFormData = typeof FormData !== "undefined" && fetchOptions.body instanceof FormData;
   let response: Response;
   let payload: Record<string, unknown>;
   try {
     response = await fetch(`${config.url}${path}`, {
-      ...options,
+      ...fetchOptions,
       redirect: "error",
       signal: AbortSignal.timeout(45000),
-      headers: { "content-type": "application/json", authorization: `Bearer ${config.token}`,
-        ...(id ? { "idempotency-key": id } : {}), ...(options.headers ?? {}) },
+      headers: {
+        ...(isFormData ? {} : { "content-type": "application/json" }),
+        authorization: `Bearer ${config.token}`,
+        ...(id ? { "idempotency-key": id } : {}),
+        ...(fetchOptions.headers ?? {}),
+      },
     });
     payload = await response.json() as Record<string, unknown>;
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error();

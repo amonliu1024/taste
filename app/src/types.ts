@@ -19,10 +19,12 @@ export interface AssetRecord {
   canvasWidth: number;
   canvasHeight: number;
   hasPreview: boolean;
+  thumbhash: string | null;
   createdAt: string;
   updatedAt: string;
   originalUrl: string;
   previewUrl: string;
+  thumbUrl: string;
   htmlUrl: string | null;
 }
 

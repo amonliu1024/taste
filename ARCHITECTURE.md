@@ -13,7 +13,7 @@ taste CLI ────────┘                                  v
   client.json / 环境变量配置同一地址                        HTTP service（127.0.0.1:4178）
   import 上传文件内容                              ├─ LibraryStore ─ SQLite
                                                    │        └───── Runtime 文件
-                                                   └─ preview ─ image-worker（sharp）
+                                                   └─ preview（主进程异步 sharp）
                                                                ├ heif-dec / heif-convert（HEIC）
                                                                └ Chrome（HTML 与网站截图）
 ```
@@ -22,16 +22,16 @@ CLI 始终连接服务器，缺少连接配置或凭据时直接报错。开发�
 
 ## 模块
 
-- `app/src/`：素材墙、抽屉和无限画布，只消费 HTTP 返回的资源表示；导出通过浏览器下载 `/api/export`。
-- `app/cli/`：只包含远程客户端、连接配置和 SSH 备份；不导入服务端模块。`client.ts` 统一解析配置、鉴权、超时及重试编号；导入得到持久化回执后，核对本机源文件内容再按模式删除。客户端安装和固定清单分发见[维护说明](docs/operations/client-server.md)。
-- `app/server/http.ts`：路由、请求校验和访问边界（回环地址加 `TASTE_PUBLIC_URL`），鉴权通过后导出单个原文件或 zip。
+- `app/src/`：素材墙、抽屉和无限画布，只消费 HTTP 返回的资源表示；首页与抽屉使用 640px 缩略图、ThumbHash 占位、悬停预加载与 Service Worker（`app/public/sw.js`）持久化媒体缓存，画布按缩略图 → 高清预览 → 原图渐进叠加，单选图片后台预热原图并通过 `clipboard-worker.ts` 在 Web Worker 中准备 PNG 剪贴板数据；导出通过浏览器下载 `/api/export`。
+- `app/cli/`：只包含远程客户端、连接配置和 SSH 备份；不导入服务端模块。`client.ts` 统一解析配置、鉴权、超时及重试编号；导入先算 SHA-256 预检去重（幂等重试除外），通过 `multipart/form-data` 二进制上传，得到持久化回执后核对源文件 SHA-256 再按模式删除。客户端安装和固定清单分发见[维护说明](docs/operations/client-server.md)。
+- `app/server/http.ts`：路由、请求校验和访问边界（回环地址加 `TASTE_PUBLIC_URL`），提供哈希预检 `/api/assets/check-hashes`、支持 `multipart/form-data` 与旧版 JSON 的上传入口、带内容指纹的 `immutable` 媒体缓存与 `ETag/304` 校验，鉴权通过后导出单个原文件或 zip。
+- `app/server/multipart.ts`：零依赖流式 `multipart/form-data` 解析器，文件边落盘到 `.incoming/` 边计算 SHA-256。
 - `app/server/auth.ts`：客户端 Token 校验和签名浏览器会话；对外服务缺少凭据时拒绝启动。
-- `app/server/maintenance.ts`：显式指定 Runtime 的预览重建维护入口。
+- `app/server/maintenance.ts`：显式指定 Runtime 的预览与缩略图重建维护入口。
 - `app/server/zip.ts`：以 STORE 方式打包多选导出，文件名按 UTF-8 标记写入。
-- `app/server/library.ts`：内容组、素材、排序、布局、路径与文件生命周期的唯一技术 Owner，也承担预览重建（`regeneratePreviews`）与持久化请求回执。
-- `app/server/preview.ts`：图片尺寸、预览、自动去边检测、HTML 与网站截图的入口。裁切框由 `library.ts` 的 `setAssetCrop` 统一写入，前端 `app/src/media.tsx` 统一按裁切框显示预览与原图。导入时把 HEIC/HEIF 转为 JPEG 保存，去重仍按来源文件哈希。
+- `app/server/library.ts`：内容组、素材、排序、布局、路径与文件生命周期的唯一技术 Owner，也承担预览重建（`regeneratePreviews`）与持久化请求回执；列表读取采用批量查询，导入在事务外先验重并并发处理图片，事务内仅做原子落盘与写库。
+- `app/server/preview.ts`、`app/server/thumbhash.ts`：在主进程通过异步 `sharp` 单次解码流水线同时产出图片尺寸、自动去边裁切框（直接扫描 `Uint8Array`）、640px WebP 缩略图、2400px WebP 高清预览与 ThumbHash，以及 HTML/网站截图与缩略图。HEIC/HEIF 交给 Linux 的 `heif-dec`/`heif-convert` 或 macOS 的 `sips` 异步转为 JPEG 保存，去重仍按来源文件哈希。
 - `app/server/capture-network.ts`：校验网站协议与目的地址，截图浏览器通过独立的回环代理访问站点、跳转地址和页面资源。代理只连接核验过的公开 IP。
-- `app/server/image-worker.ts`：sharp 只有异步接口，而导入在同步事务里运行，`preview.ts` 用同步子进程调用它，调用方保持同步且与平台无关。HEIC 使用 HEVC 编码，sharp 自带的 libheif 不含该解码器，交给 Linux 的 `heif-dec`/`heif-convert` 或 macOS 的 `sips`。
 - `app/server/runtime.ts`：解析并创建仓库外的 Runtime 目录。
 
 ## 配置
@@ -53,10 +53,11 @@ CLI 始终连接服务器，缺少连接配置或凭据时直接报错。开发�
 db/taste.sqlite
 files/<asset-id>/<stored-name>
 previews/<asset-id>.<webp|jpg>
+previews/<asset-id>-thumb.webp
 .incoming/
 ```
 
-[预览生成器](app/server/preview.ts)为图片生成 WebP 预览，为 HTML 生成 JPG 截图；历史预览可能保留旧格式，执行 `regenerate-previews` 后按当前规则重建。
+[预览生成器](app/server/preview.ts)为图片生成 640px 列表缩略图（`-thumb.webp`）、2400px 高清预览（`.webp`）与 ThumbHash，为 HTML 生成 JPG 截图与 640px WebP 缩略图；历史素材在执行 `regenerate-previews` 前会自动回退到已有预览，重建后自动切换。
 
 数据库中的文件路径都相对 Runtime 根保存，完整备份可以整体恢复到另一台机器。封面由首个有效素材决定。服务进程和日志由 systemd 管理。正式素材、SQLite、预览和日志都不能进入 Git。测试必须使用临时 `TASTE_HOME`。
 

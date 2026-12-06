@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { api } from "./api";
+import { clipboardPlan, isClipboardImageReady, prefetchClipboardImage } from "./clipboard";
 import ConfirmPopover from "./ConfirmPopover";
 import { AddMaterialIcon, AddStagedIcon, ArrowIcon, CloseIcon, EmptyStagedIcon, ExportIcon, FitIcon, HtmlIcon, MoveIcon, RecaptureIcon, TrashIcon, TrayIcon } from "./Icons";
 import { CroppedImage, displaySize } from "./media";
@@ -58,35 +59,8 @@ function wantsOriginal(asset: AssetRecord, viewport: Viewport, loaded: boolean):
   return devicePixels > previewPixelWidth(asset) * 0.9;
 }
 
-function imageClipboardType(name: string): string | null {
-  const extension = name.slice(name.lastIndexOf(".")).toLowerCase();
-  return ({
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".gif": "image/gif",
-    ".webp": "image/webp",
-    ".avif": "image/avif",
-  } as Record<string, string>)[extension] ?? null;
-}
-
-// 转成同分辨率 PNG；有去边裁切框时只保留裁切区域，与画布上看到的一致。
-async function imageAsPng(source: Blob, crop: AssetRecord["crop"] = null): Promise<Blob> {
-  const bitmap = await createImageBitmap(source);
-  try {
-    const region = crop ?? { x: 0, y: 0, width: bitmap.width, height: bitmap.height };
-    const canvas = document.createElement("canvas");
-    canvas.width = region.width;
-    canvas.height = region.height;
-    const context = canvas.getContext("2d");
-    if (!context) throw new Error("浏览器无法转换这张图片。 ");
-    context.drawImage(bitmap, region.x, region.y, region.width, region.height, 0, 0, region.width, region.height);
-    return await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error("浏览器无法转换这张图片。 ")), "image/png");
-    });
-  } finally {
-    bitmap.close();
-  }
+function hasDistinctThumb(asset: AssetRecord): boolean {
+  return asset.thumbUrl.includes("v=t2-") && asset.thumbUrl !== asset.previewUrl;
 }
 
 type ResizeCorner = "nw" | "ne" | "sw" | "se";
@@ -157,6 +131,7 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
   const [marquee, setMarquee] = useState<Marquee | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [interactiveId, setInteractiveId] = useState<string | null>(null);
+  const [loadedPreviews, setLoadedPreviews] = useState<ReadonlySet<string>>(new Set());
   const [loadedOriginals, setLoadedOriginals] = useState<ReadonlySet<string>>(new Set());
   const [title, setTitle] = useState(item.title);
   const [note, setNote] = useState(item.note);
@@ -184,6 +159,7 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
     setAssets(item.assets);
     assetsRef.current = item.assets;
     previousSizeRef.current.clear();
+    setLoadedPreviews(new Set());
     setLoadedOriginals(new Set());
     setTitle(item.title);
     setNote(item.note);
@@ -686,8 +662,15 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
     onSuccess(ids.length === 1 ? "已开始下载素材" : `已开始下载 ${ids.length} 个素材的压缩包`);
   }
 
-  // 从原图地址读取完整分辨率内容。浏览器能直接写入原格式时保留原文件字节；
-  // 剪贴板不支持该格式时（如部分浏览器中的 JPEG/WebP）才转为同分辨率 PNG。
+  // 单选图片时在后台静默预热原图（必要时在 Worker 里提前转好 PNG），让 ⌘C 毫秒级响应。
+  useEffect(() => {
+    if (selectedIds.length !== 1) return;
+    const asset = assetsRef.current.find((candidate) => candidate.id === selectedIds[0]);
+    if (asset && asset.kind === "image") prefetchClipboardImage(asset);
+  }, [selectedIds, assets]);
+
+  // 从原图地址读取完整分辨率内容。优先直接复用单选时已预热的成品 Blob；
+  // 剪贴板不支持原格式或有去边裁切时，由 Web Worker 后台转为同分辨率 PNG。
   async function copySelection() {
     if (copyingRef.current) return;
     if (selectedIds.length !== 1) {
@@ -706,18 +689,11 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
 
     copyingRef.current = true;
     try {
-      const sourceType = imageClipboardType(asset.name);
-      const canWriteOriginal = !asset.crop && Boolean(sourceType && (typeof ClipboardItem.supports !== "function"
-        ? sourceType === "image/png"
-        : ClipboardItem.supports(sourceType)));
-      const original = fetch(asset.originalUrl).then(async (response) => {
-        if (!response.ok) throw new Error("原图读取失败。 ");
-        return response.blob();
-      });
-      const targetType = canWriteOriginal && sourceType ? sourceType : "image/png";
-      const content = canWriteOriginal ? original : original.then((blob) => imageAsPng(blob, asset.crop));
+      const { canWriteOriginal, targetType } = clipboardPlan(asset);
+      if (!isClipboardImageReady(asset)) onSuccess("正在准备原图…");
+      const prefetched = prefetchClipboardImage(asset);
       // 立即发起 write，让异步原图读取仍归属于这次 Command+C 用户操作。
-      await navigator.clipboard.write([new ClipboardItem({ [targetType]: content })]);
+      await navigator.clipboard.write([new ClipboardItem({ [targetType]: prefetched.promise })]);
       onSuccess(canWriteOriginal ? "已复制原图" : asset.crop ? "已复制去边后的图片" : "已复制原始分辨率图片");
     } catch (error) {
       onError(error instanceof Error ? error.message : "复制图片失败。 ");
@@ -920,7 +896,23 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
                 <div className="canvas-html-placeholder"><span>HTML</span><small>{asset.name}</small></div>
               ) : viewportReady && isNearViewport(asset, viewport) && (
                 <div className="node-media">
-                  <CroppedImage asset={asset} fit="contain" src={asset.previewUrl} alt={asset.name} draggable={false} />
+                  {hasDistinctThumb(asset) ? (
+                    <>
+                      <CroppedImage asset={asset} fit="contain" src={asset.thumbUrl} alt={asset.name} draggable={false} decoding="async" />
+                      <CroppedImage
+                        asset={asset}
+                        fit="contain"
+                        className={`node-preview ${loadedPreviews.has(asset.id) ? "is-ready" : ""}`}
+                        src={asset.previewUrl}
+                        alt=""
+                        draggable={false}
+                        decoding="async"
+                        onLoad={() => setLoadedPreviews((current) => (current.has(asset.id) ? current : new Set(current).add(asset.id)))}
+                      />
+                    </>
+                  ) : (
+                    <CroppedImage asset={asset} fit="contain" src={asset.previewUrl} alt={asset.name} draggable={false} decoding="async" />
+                  )}
                   {wantsOriginal(asset, viewport, loadedOriginals.has(asset.id)) && (
                     <CroppedImage
                       asset={asset}
@@ -929,6 +921,7 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
                       src={asset.originalUrl}
                       alt=""
                       draggable={false}
+                      decoding="async"
                       onLoad={() => setLoadedOriginals((current) => (current.has(asset.id) ? current : new Set(current).add(asset.id)))}
                     />
                   )}
@@ -1058,7 +1051,7 @@ export default function CanvasView({ item, allItems, onBack, onChange, onLibrary
                   {staged.map((asset) => (
                     <button key={asset.id} className="staged-material" onClick={() => act(() => api.moveAsset(asset.id, item.id))}>
                       <span title={asset.name}>{asset.name}</span>
-                      {asset.kind === "html" && !asset.hasPreview ? <span className="staged-html">HTML</span> : <img src={asset.previewUrl} alt="" />}
+                      {asset.kind === "html" && !asset.hasPreview ? <span className="staged-html">HTML</span> : <img src={asset.thumbUrl} alt="" loading="lazy" decoding="async" />}
                     </button>
                   ))}
                 </div>

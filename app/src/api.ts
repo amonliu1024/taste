@@ -1,13 +1,37 @@
 import type { AssetRecord, FormRecord, ItemRecord, TrashRecord, WebsiteResult } from "./types";
 
+function clearMediaCache(): void {
+  try {
+    navigator.serviceWorker?.controller?.postMessage({ type: "CLEAR_MEDIA_CACHE" });
+  } catch { /* ignore */ }
+  try {
+    if ("caches" in window) void caches.delete("taste-media-v1");
+  } catch { /* ignore */ }
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const isFormData = typeof FormData !== "undefined" && options.body instanceof FormData;
   const response = await fetch(path, {
     ...options,
-    headers: options.body ? { "content-type": "application/json", ...(options.headers ?? {}) } : options.headers,
+    headers: options.body && !isFormData
+      ? { "content-type": "application/json", ...(options.headers ?? {}) }
+      : options.headers,
   });
+  if (response.status === 401) clearMediaCache();
   const value = await response.json() as T & { error?: string };
   if (!response.ok) throw new Error(value.error ?? "请求失败。 ");
   return value;
+}
+
+async function sha256File(file: File): Promise<string | null> {
+  if (!globalThis.crypto?.subtle) return null;
+  try {
+    const buffer = await file.arrayBuffer();
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", buffer);
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return null;
+  }
 }
 
 export const api = {
@@ -50,10 +74,37 @@ export const api = {
     });
   },
   async upload(files: File[], title: string, note: string, tags: string[], itemId?: string): Promise<ItemRecord> {
-    const encoded = await Promise.all(files.map(async (file) => ({ name: file.name, data: await fileToBase64(file) })));
+    // 浏览器支持 Web Crypto 时先算哈希预检去重，重复文件 0 字节秒拒。
+    const hashes = await Promise.all(files.map((file) => sha256File(file)));
+    if (hashes.every((hash): hash is string => Boolean(hash))) {
+      const seen = new Set<string>();
+      for (let index = 0; index < hashes.length; index += 1) {
+        if (seen.has(hashes[index])) throw new Error(`本次导入包含重复文件：${files[index].name}`);
+        seen.add(hashes[index]);
+      }
+      const { duplicates } = await request<{ duplicates: Array<{ sha256: string; assetId: string }> }>("/api/assets/check-hashes", {
+        method: "POST",
+        body: JSON.stringify({ hashes }),
+      });
+      if (duplicates.length > 0) {
+        const hit = duplicates[0];
+        const matchedIndex = hashes.indexOf(hit.sha256);
+        const name = matchedIndex >= 0 ? files[matchedIndex].name : hit.sha256;
+        throw new Error(`重复文件已存在：${name}（文件 ${hit.assetId}）`);
+      }
+    }
+
+    const form = new FormData();
+    if (title) form.append("title", title);
+    if (note) form.append("note", note);
+    if (itemId) form.append("itemId", itemId);
+    if (tags.length > 0) form.append("tags", JSON.stringify(tags));
+    for (const file of files) {
+      form.append("files", file, file.name);
+    }
     return (await request<{ item: ItemRecord }>("/api/import/uploads", {
       method: "POST",
-      body: JSON.stringify({ files: encoded, title, note, tags, itemId }),
+      body: form,
     })).item;
   },
   async layout(assetId: string, layout: { x: number; y: number; width: number; height: number }): Promise<AssetRecord> {
@@ -90,12 +141,3 @@ export const api = {
     return request("/api/trash/empty", { method: "POST", body: JSON.stringify({ confirm: "DELETE" }) });
   },
 };
-
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
-}

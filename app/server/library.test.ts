@@ -32,28 +32,32 @@ function fixture() {
   };
 }
 
-test("copy import preserves the source and duplicate hashes are rejected", () => {
+test("copy import preserves the source and duplicate hashes are rejected", async () => {
   const f = fixture();
   try {
     writeFileSync(f.source, PNG_A);
-    const item = upload(f.store, [f.source], { note: "参考", tags: ["UI", "UI"] });
+    const item = await upload(f.store, [f.source], { note: "参考", tags: ["UI", "UI"] });
     assert.equal(existsSync(f.source), true);
     assert.equal(item.note, "参考");
     assert.deepEqual(item.tags, ["UI"]);
     assert.equal(item.assets.length, 1);
-    assert.throws(() => upload(f.store, [f.source]), /重复文件已存在/);
+    assert.ok(item.assets[0].thumbUrl.includes("/thumb?v=t2-"));
+    assert.ok(item.assets[0].thumbhash && item.assets[0].thumbhash.length > 0);
+    assert.equal(existsSync(f.store.resolveAssetPath(item.assets[0].id, "thumb").path), true);
+    assert.equal(f.store.findDuplicateHashes([item.assets[0].sha256]).length, 1);
+    await assert.rejects(() => upload(f.store, [f.source]), /重复文件已存在/);
   } finally {
     f.close();
   }
 });
 
-test("an empty content item can be created and later receive a file", () => {
+test("an empty content item can be created and later receive a file", async () => {
   const f = fixture();
   try {
     const empty = f.store.createItem("待补灵感", "先记想法", ["待补"]);
     assert.equal(empty.assets.length, 0);
     writeFileSync(f.source, PNG_A);
-    const updated = upload(f.store, [f.source], { itemId: empty.id });
+    const updated = await upload(f.store, [f.source], { itemId: empty.id });
     assert.equal(updated.assets.length, 1);
     assert.equal(updated.title, "待补灵感");
     assert.equal(updated.note, "先记想法");
@@ -119,7 +123,7 @@ test("content groups accept one atomic complete ordering", () => {
   }
 });
 
-test("a restored current snapshot preserves library content, files and receipts across reopening", () => {
+test("a restored current snapshot preserves library content, files and receipts across reopening", async () => {
   const f = fixture();
   const second = join(f.root, "second.png");
   const restored = join(f.root, "restored");
@@ -127,10 +131,22 @@ test("a restored current snapshot preserves library content, files and receipts 
     writeFileSync(f.source, PNG_A);
     writeFileSync(second, PNG_B);
     const key = "12345678-1234-1234-1234-123456789abc";
-    const receipt = f.store.executeRequest(key, "local", "import-digest", () => ({ status: 201, body: upload(f.store, [f.source, second], { tags: ["保留"] }) }));
+    const receipt = await f.store.importUploadsWithReceipt(
+      [
+        { path: f.source, name: "source.png" },
+        { path: second, name: "second.png" },
+      ],
+      { tags: ["保留"] },
+      { key, client: "local", digest: "import-digest" },
+    );
     const items = f.store.listItems();
     const forms = f.store.listForms();
-    const files = items[0].assets.map((asset) => ({ id: asset.id, original: readFileSync(f.store.resolveAssetPath(asset.id, "original").path), preview: readFileSync(f.store.resolveAssetPath(asset.id, "preview").path) }));
+    const files = items[0].assets.map((asset) => ({
+      id: asset.id,
+      original: readFileSync(f.store.resolveAssetPath(asset.id, "original").path),
+      preview: readFileSync(f.store.resolveAssetPath(asset.id, "preview").path),
+      thumb: readFileSync(f.store.resolveAssetPath(asset.id, "thumb").path),
+    }));
     const database = f.store.paths.db;
     const home = f.store.paths.home;
     f.store.close();
@@ -149,6 +165,7 @@ test("a restored current snapshot preserves library content, files and receipts 
         for (const file of files) {
           assert.deepEqual(readFileSync(store.resolveAssetPath(file.id, "original").path), file.original);
           assert.deepEqual(readFileSync(store.resolveAssetPath(file.id, "preview").path), file.preview);
+          assert.deepEqual(readFileSync(store.resolveAssetPath(file.id, "thumb").path), file.thumb);
         }
         const created = store.createItem("恢复后可写");
         store.trashItem(created.id);
@@ -165,11 +182,11 @@ test("a restored current snapshot preserves library content, files and receipts 
   }
 });
 
-test("moving the last asset to staging removes the empty item and can create a new item", () => {
+test("moving the last asset to staging removes the empty item and can create a new item", async () => {
   const f = fixture();
   try {
     writeFileSync(f.source, PNG_A);
-    const item = upload(f.store, [f.source], { note: "旧备注" });
+    const item = await upload(f.store, [f.source], { note: "旧备注" });
     const asset = f.store.moveAsset(item.assets[0].id, null);
     assert.equal(asset.state, "staged");
     assert.throws(() => f.store.getItem(item.id), /不存在/);
@@ -181,14 +198,14 @@ test("moving the last asset to staging removes the empty item and can create a n
   }
 });
 
-test("appended and moved assets receive a free initial position", () => {
+test("appended and moved assets receive a free initial position", async () => {
   const f = fixture();
   const second = join(f.root, "second.png");
   try {
     writeFileSync(f.source, PNG_A);
     writeFileSync(second, PNG_B);
-    const item = upload(f.store, [f.source]);
-    const appended = upload(f.store, [second], { itemId: item.id });
+    const item = await upload(f.store, [f.source]);
+    const appended = await upload(f.store, [second], { itemId: item.id });
     assert.notDeepEqual(
       [appended.assets[0].x, appended.assets[0].y],
       [appended.assets[1].x, appended.assets[1].y],
@@ -198,14 +215,16 @@ test("appended and moved assets receive a free initial position", () => {
   }
 });
 
-test("asset movement, item trash and permanent empty follow one state machine", () => {
+test("asset movement, item trash and permanent empty follow one state machine", async () => {
   const f = fixture();
   const second = join(f.root, "second.png");
   try {
     writeFileSync(f.source, PNG_A);
     writeFileSync(second, PNG_B);
-    const firstItem = upload(f.store, [f.source]);
-    const secondItem = upload(f.store, [second]);
+    const firstItem = await upload(f.store, [f.source]);
+    const secondItem = await upload(f.store, [second]);
+    const thumbPath = f.store.resolveAssetPath(firstItem.assets[0].id, "thumb").path;
+    assert.equal(existsSync(thumbPath), true);
     const moved = f.store.moveAsset(secondItem.assets[0].id, firstItem.id);
     assert.equal(moved.itemId, firstItem.id);
     assert.throws(() => f.store.getItem(secondItem.id), /不存在/);
@@ -217,6 +236,7 @@ test("asset movement, item trash and permanent empty follow one state machine", 
     const result = f.store.emptyTrash("DELETE");
     assert.deepEqual(result, { deletedItems: 1, deletedAssets: 2 });
     assert.equal(f.store.listTrash().items.length, 0);
+    assert.equal(existsSync(thumbPath), false);
   } finally {
     f.close();
   }
@@ -240,27 +260,27 @@ test("colored borders are cropped for display while full-bleed images stay whole
   try {
     const framed = join(f.root, "framed.png");
     await writeFramedPng(framed, { width: 400, height: 300 }, { x: 40, y: 30, width: 300, height: 150 }, [230, 40, 90], [20, 20, 20]);
-    const asset = upload(f.store, [framed]).assets[0];
+    const asset = (await upload(f.store, [framed])).assets[0];
     assert.deepEqual(asset.crop, { x: 40, y: 30, width: 300, height: 150 });
     assert.equal(asset.width, 400);
     assert.equal(Math.round(asset.canvasWidth / asset.canvasHeight), 2);
 
     const bleed = join(f.root, "bleed.png");
     await writeFramedPng(bleed, { width: 400, height: 300 }, { x: 0, y: 0, width: 400, height: 300 }, [255, 255, 255], [20, 120, 200]);
-    assert.equal(upload(f.store, [bleed]).assets[0].crop, null);
+    assert.equal((await upload(f.store, [bleed])).assets[0].crop, null);
 
     // 同底色上的零散内容（十字：外框边上大多仍是底色）回留约 3% 长边的呼吸边距；实心色块则贴边裁。
     const sparse = join(f.root, "sparse.png");
     const bar = (x: number, y: number) => within({ x: 150, y: 145, width: 100, height: 10 })(x, y) || within({ x: 195, y: 120, width: 10, height: 60 })(x, y);
     await writeFramedPng(sparse, { width: 400, height: 300 }, bar, [255, 255, 255], [20, 20, 20]);
-    assert.deepEqual(upload(f.store, [sparse]).assets[0].crop, { x: 138, y: 108, width: 124, height: 84 });
+    assert.deepEqual((await upload(f.store, [sparse])).assets[0].crop, { x: 138, y: 108, width: 124, height: 84 });
 
-    const off = f.store.setAssetCrop(asset.id, false);
+    const off = await f.store.setAssetCrop(asset.id, false);
     assert.equal(off.crop, null);
     assert.equal(Math.round((off.canvasWidth / off.canvasHeight) * 3), 4);
-    f.store.refreshCrops();
+    await f.store.refreshCrops();
     assert.equal(f.store.getAsset(asset.id).crop, null);
-    assert.deepEqual(f.store.setAssetCrop(asset.id, true).crop, asset.crop);
+    assert.deepEqual((await f.store.setAssetCrop(asset.id, true)).crop, asset.crop);
   } finally {
     f.close();
   }
@@ -273,24 +293,24 @@ test("HEIC imports are stored as JPEG and tag usage is listed for reuse", { skip
     await writeFramedPng(png, { width: 64, height: 48 }, { x: 0, y: 0, width: 64, height: 48 }, [0, 0, 0], [200, 90, 40]);
     const heic = join(f.root, "photo.heic");
     assert.equal(spawnSync("/usr/bin/sips", ["-s", "format", "heic", png, "--out", heic]).status, 0);
-    const item = upload(f.store, [heic], { tags: ["摄影", "暖色"] });
+    const item = await upload(f.store, [heic], { tags: ["摄影", "暖色"] });
     assert.equal(item.title, "photo");
     assert.equal(item.assets[0].name, "photo.jpg");
     assert.equal(item.assets[0].width, 64);
-    assert.throws(() => upload(f.store, [heic]), /重复文件已存在/);
+    await assert.rejects(() => upload(f.store, [heic]), /重复文件已存在/);
     writeFileSync(f.source, PNG_A);
-    upload(f.store, [f.source], { tags: ["摄影"] });
+    await upload(f.store, [f.source], { tags: ["摄影"] });
     assert.deepEqual(f.store.listTags(), [{ name: "摄影", count: 2 }, { name: "暖色", count: 1 }]);
   } finally {
     f.close();
   }
 });
 
-test("renaming an asset keeps its real extension and rejects an empty name", () => {
+test("renaming an asset keeps its real extension and rejects an empty name", async () => {
   const f = fixture();
   try {
     writeFileSync(f.source, PNG_A);
-    const asset = upload(f.store, [f.source]).assets[0];
+    const asset = (await upload(f.store, [f.source])).assets[0];
     assert.equal(f.store.renameAsset(asset.id, "海报·新名称").name, "海报·新名称.png");
     assert.equal(f.store.renameAsset(asset.id, "海报·再改.PNG").name, "海报·再改.png");
     assert.equal(f.store.renameAsset(asset.id, "版本1.2").name, "版本1.2.png");
@@ -301,7 +321,7 @@ test("renaming an asset keeps its real extension and rejects an empty name", () 
   }
 });
 
-test("forms are seeded once, extensible, and removable without touching item tags", () => {
+test("forms are seeded once, extensible, and removable without touching item tags", async () => {
   const root = mkdtempSync(join(tmpdir(), "taste-test-"));
   const runtime = join(root, "runtime");
   const source = join(root, "source.png");
@@ -319,7 +339,7 @@ test("forms are seeded once, extensible, and removable without touching item tag
     assert.throws(() => store.addForm("动效"), /已存在/);
     assert.throws(() => store.addForm("  "), /不能为空/);
 
-    upload(store, [source], { tags: ["动效"] });
+    await upload(store, [source], { tags: ["动效"] });
     assert.equal(store.listForms().find((form) => form.name === "动效")?.count, 1);
 
     // 移除只出清单，内容组上的同名标签保留，计数随之归零（形态已不在清单）。
@@ -336,6 +356,42 @@ test("forms are seeded once, extensible, and removable without touching item tag
     assert.equal(store.listForms().length, 0);
   } finally {
     store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("legacy libraries without thumb columns fall back safely and backfill on regeneratePreviews", async () => {
+  const root = mkdtempSync(join(tmpdir(), "taste-legacy-thumb-"));
+  const runtime = join(root, "runtime");
+  const source = join(root, "source.png");
+  writeFileSync(source, PNG_A);
+  try {
+    const initial = new LibraryStore(runtime);
+    const saved = await upload(initial, [source], { title: "历史图" });
+    initial.close();
+
+    const rawDb = new DatabaseSync(join(runtime, "db", "taste.sqlite"));
+    rawDb.exec("ALTER TABLE assets DROP COLUMN thumb_path; ALTER TABLE assets DROP COLUMN thumbhash");
+    rawDb.close();
+
+    const migrated = new LibraryStore(runtime);
+    try {
+      const before = migrated.getItem(saved.id).assets[0];
+      assert.equal(before.thumbhash, null);
+      // 缺少 thumb_path 时回退到 preview，且版本指纹以 p2- 开头，重建后切换为 t2-。
+      assert.ok(before.thumbUrl.includes("/thumb?v=p2-"));
+      assert.equal(migrated.resolveAssetPath(before.id, "thumb").path, migrated.resolveAssetPath(before.id, "preview").path);
+
+      const regen = await migrated.regeneratePreviews();
+      assert.equal(regen.regenerated, 1);
+      const after = migrated.getItem(saved.id).assets[0];
+      assert.ok(after.thumbUrl.includes("/thumb?v=t2-"));
+      assert.ok(after.thumbhash && after.thumbhash.length > 0);
+      assert.notEqual(migrated.resolveAssetPath(after.id, "thumb").path, migrated.resolveAssetPath(after.id, "preview").path);
+    } finally {
+      migrated.close();
+    }
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

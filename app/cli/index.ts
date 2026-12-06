@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -31,23 +32,67 @@ function positionals(args: string[]): string[] {
   return result;
 }
 
-async function request(path: string, options: RequestInit = {}): Promise<Record<string, unknown>> {
+async function request(path: string, options: RequestInit & { readOnly?: boolean } = {}): Promise<Record<string, unknown>> {
   return remoteRequest(config, path, options, requestId);
 }
 
-// 导入统一上传文件内容，本机与远程服务走同一条路径；服务端确认入库后，默认移动模式才删除本机源文件。
+function sha256Buffer(buffer: Buffer): string {
+  return createHash("sha256").update(buffer).digest("hex");
+}
+
+// 导入统一以二进制 multipart 上传文件内容，先算 SHA-256 预检去重（幂等重试时跳过预检直查回执）；
+// 服务端确认入库后，默认移动模式核对源文件 SHA-256 无变化再删除本机源文件。
 async function importFiles(paths: string[], mode: "move" | "copy", fields: { title?: string; note?: string; tags?: string[]; itemId?: string }): Promise<unknown> {
   if (paths.length === 0) throw new Error("至少需要一个文件路径。");
-  const files = paths.map((path) => ({ name: basename(path), data: readFileSync(path).toString("base64") }));
-  const payload = await request("/api/import/uploads", { method: "POST", body: JSON.stringify({ files, ...fields }) });
+  const prepared = paths.map((path) => {
+    const buffer = readFileSync(path);
+    return { path, name: basename(path), buffer, sha256: sha256Buffer(buffer) };
+  });
+
+  const seen = new Set<string>();
+  for (const file of prepared) {
+    if (seen.has(file.sha256)) throw new Error(`本次导入包含重复文件：${file.name}`);
+    seen.add(file.sha256);
+  }
+
+  // 非幂等重试时先发轻量哈希预检，重复文件 0 字节拦截；老服务端无此接口时平滑跳过。
+  if (!requestId) {
+    try {
+      const check = await request("/api/assets/check-hashes", {
+        method: "POST",
+        readOnly: true,
+        body: JSON.stringify({ hashes: prepared.map((file) => file.sha256) }),
+      });
+      const duplicates = Array.isArray(check.duplicates) ? check.duplicates as Array<{ sha256: string; assetId: string }> : [];
+      if (duplicates.length > 0) {
+        const hit = duplicates[0];
+        const matched = prepared.find((file) => file.sha256 === hit.sha256);
+        throw new Error(`重复文件已存在：${matched?.name ?? hit.sha256}（文件 ${hit.assetId}）`);
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith("重复文件已存在")) throw error;
+      if (error instanceof Error && !error.message.includes("HTTP 404")) throw error;
+    }
+  }
+
+  const form = new FormData();
+  if (fields.title !== undefined) form.append("title", fields.title);
+  if (fields.note !== undefined) form.append("note", fields.note);
+  if (fields.itemId !== undefined) form.append("itemId", fields.itemId);
+  if (fields.tags && fields.tags.length > 0) form.append("tags", JSON.stringify(fields.tags));
+  for (const file of prepared) {
+    form.append("files", new Blob([file.buffer]), file.name);
+  }
+
+  const payload = await request("/api/import/uploads", { method: "POST", body: form });
   if (mode === "move") {
     const failures: string[] = [];
-    for (const [index, path] of paths.entries()) {
+    for (const file of prepared) {
       try {
-        if (readFileSync(path).toString("base64") !== files[index].data) throw new Error("源文件已变化");
-        unlinkSync(path);
+        if (sha256Buffer(readFileSync(file.path)) !== file.sha256) throw new Error("源文件已变化");
+        unlinkSync(file.path);
       } catch {
-        failures.push(path);
+        failures.push(file.path);
       }
     }
     if (failures.length > 0) throw new Error(`内容已安全导入，但源文件已变化或未能移除：${failures.join("、")}`);

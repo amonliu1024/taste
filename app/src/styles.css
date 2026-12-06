@@ -132,7 +132,7 @@ input:focus-visible, textarea:focus-visible { border-color: var(--focus); box-sh
   user-select: none;
   transition: opacity 160ms ease, scale 180ms cubic-bezier(.2,.8,.2,1), box-shadow 180ms ease, width 200ms ease, height 200ms ease;
 }
-.library-card-open { position: relative; width: 100%; display: block; padding: 0; border: 0; background: transparent; text-align: left; }
+.library-card-open { position: relative; width: 100%; height: 100%; display: block; padding: 0; border: 0; background: transparent; background-size: cover; background-position: center; text-align: left; }
 /* 1px 淡内描线压在素材上：浅暖底色与白底截图之间保持清晰边界。 */
 .library-card-open::after { content: ""; position: absolute; inset: 0; box-shadow: inset 0 0 0 1px rgba(27, 27, 26, 0.12); pointer-events: none; }
 .library-card-open > img { width: 100%; height: auto; display: block; transition: opacity 180ms ease; }
@@ -266,16 +266,16 @@ input:focus-visible, textarea:focus-visible { border-color: var(--focus); box-sh
 .canvas-node > iframe { width: 100%; height: 100%; display: block; border: 0; background: #fbfbf9; pointer-events: auto; }
 .node-media { position: relative; width: 100%; height: 100%; }
 .node-media > img { position: absolute; inset: 0; width: 100%; height: 100%; display: block; object-fit: contain; background: #fbfbf9; }
-.node-media > img.node-original { background: transparent; opacity: 0; transition: opacity 120ms ease; }
-.node-media > img.node-original.is-ready { opacity: 1; }
+.node-media > img.node-preview, .node-media > img.node-original { background: transparent; opacity: 0; transition: opacity 120ms ease; }
+.node-media > img.node-preview.is-ready, .node-media > img.node-original.is-ready { opacity: 1; }
 /* 自动去边：外框按裁切区域取景，内部图片按百分比偏移，预览与原图共用同一裁切框。 */
 .crop-frame { position: relative; display: block; overflow: hidden; }
 .crop-frame > img { position: absolute; display: block; max-width: none; }
 .library-card.is-dragging .library-card-open > .crop-frame { height: 100%; }
 .node-media:has(> .crop-frame) { container-type: size; }
 .node-media > .crop-frame { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); background: #fbfbf9; }
-.node-media > .crop-frame.node-original { background: transparent; opacity: 0; transition: opacity 120ms ease; }
-.node-media > .crop-frame.node-original.is-ready { opacity: 1; }
+.node-media > .crop-frame.node-preview, .node-media > .crop-frame.node-original { background: transparent; opacity: 0; transition: opacity 120ms ease; }
+.node-media > .crop-frame.node-preview.is-ready, .node-media > .crop-frame.node-original.is-ready { opacity: 1; }
 .canvas-html-placeholder { width: 100%; height: 100%; display: grid; place-items: center; align-content: center; gap: var(--space-2); background: #fbfbf9; color: #777; }
 .canvas-html-placeholder span { font-size: 14px; letter-spacing: .12em; }
 .canvas-html-placeholder small { max-width: 80%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
