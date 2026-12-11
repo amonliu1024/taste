@@ -87,8 +87,8 @@ taste trash empty --permanently
 ### 备份与恢复
 
 ```bash
-taste backup lab                      # 默认备份到 ~/Backups/taste
-taste backup lab --to /Volumes/Disk/taste
+lab taste backup lab                      # 默认备份到 ~/Backups/amon-lab/taste
+lab taste backup lab --to /Volumes/Disk/taste
 ```
 
 `taste backup` 通过 SSH 在服务器上用 SQLite 在线备份生成一致的数据库快照，按本地时间存为 `db/taste-YYYYMMDD-HHMMSS.sqlite`，再用 rsync 增量拉取 `files/` 与 `previews/`。素材与预览只增不删，所以任一快照都能配合同目录的文件恢复到当时的状态：把选中的快照复制为新 Runtime 的 `db/taste.sqlite`，连同 `files/`、`previews/` 放进 `TASTE_HOME` 即可。服务器 Runtime 不在默认位置时用 `--remote-home` 指定。

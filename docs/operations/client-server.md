@@ -4,7 +4,7 @@ Taste 客户端只连接服务器。缺少配置、凭据错误或断线时直�
 
 ## 安装和连接
 
-源码在 `app/` 完成 `pnpm build` 后，运行 `sh scripts/install-client.sh`。安装器将已构建的客户端复制到 `~/.local/share/taste-client`，并将命令链接到 `~/.local/bin/taste`。日常运行只需要 Node.js 22.13 以上版本，不依赖源码目录、pnpm、预览依赖或服务器程序。
+个人 Mac 安装 amon-lab-cli，使用 `lab taste`。单独开发 Taste 时，源码在 `app/` 完成 `pnpm build` 后，运行 `sh scripts/install-client.sh`。安装器将已构建的客户端复制到 `~/.local/share/taste-client`，并将命令链接到 `~/.local/bin/taste`。日常运行只需要 Node.js 22.13 以上版本，不依赖源码目录、pnpm、预览依赖或服务器程序。
 
 管理员可运行 `sh scripts/package-client.sh /tmp/taste-client.tar.gz` 生成固定清单的分发包；解包后运行其中的 `scripts/install-client.sh`。包内只有客户端、安装入口和说明。`TASTE_CLIENT_DIR`、`TASTE_BIN_DIR` 可指定安装位置。
 

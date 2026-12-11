@@ -120,7 +120,7 @@ function sh(command: string, args: string[], input?: string): string {
 async function backup(args: string[]): Promise<void> {
   const [host] = positionals(args);
   const remoteHome = value(args, "--remote-home") ?? ".local/share/taste";
-  const destination = resolve(value(args, "--to") ?? join(homedir(), "Backups", "taste"));
+  const destination = resolve(value(args, "--to") ?? join(homedir(), "Backups", "amon-lab", "taste"));
   if (!host || !/^[A-Za-z0-9._@-]+$/.test(host) || host.startsWith("-")) throw new Error("用法：taste backup <ssh 主机> [--to <本机目录>] [--remote-home <服务器 Runtime 路径>]");
   if (!/^[A-Za-z0-9._/~-]+$/.test(remoteHome) || remoteHome.startsWith("-")) throw new Error("--remote-home 只能包含字母、数字和 ._/~-");
   const now = new Date();
@@ -181,7 +181,7 @@ function help(): never {
   taste form add <name> [--desc <说明>]
   taste form remove <name>       只移出清单，不动内容组上的同名标签
   taste backup <ssh 主机> [--to <目录>] [--remote-home <路径>]
-                                 把服务器 Runtime 拉回本机（默认 ~/Backups/taste）：数据库按时间留快照，素材只增不删
+                                 把服务器 Runtime 拉回本机（默认 ~/Backups/amon-lab/taste）：数据库按时间留快照，素材只增不删
 
   import 与 asset add 上传文件内容，默认在服务端入库后删除本机源文件，--copy 保留。
 `);
