@@ -143,3 +143,29 @@ test("HTML originals and viewer routes both sandbox active content under authent
     }
   });
 });
+
+test("a saved import receipt is presented at the current public URL after moving to a subpath", async () => {
+  const home = mkdtempSync(join(tmpdir(), "taste-subpath-"));
+  const clients = { local: LOCAL };
+  const key = randomUUID();
+  const input = { files: [{ name: "reference.html", data: Buffer.from("<p>Reference</p>").toString("base64") }] };
+  try {
+    for (const prefix of ["", "/taste"]) {
+      const server = createTasteHttpServer({ home, clients, publicUrl: "https://lab.example" + prefix });
+      try {
+        const address = await server.listen(0);
+        const result = await send("http://127.0.0.1:" + address.port, "/api/import/uploads", key, input);
+        assert.equal(result.status, 201);
+        const { item } = await result.json();
+        const asset = item.assets[0];
+        assert.ok(asset.originalUrl.startsWith(prefix + "/media/"));
+        assert.equal(asset.htmlUrl, prefix + "/html/" + asset.id);
+        assert.equal(server.store.listItems().length, 1);
+      } finally {
+        await server.close();
+      }
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

@@ -1,3 +1,4 @@
+const SCOPE_PATH = new URL(self.registration.scope).pathname;
 const CACHE_NAME = "taste-media-v1";
 const MAX_ENTRIES = 600;
 const TRIM_BATCH = 60;
@@ -8,8 +9,7 @@ self.addEventListener("install", () => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil((async () => {
-    const keys = await caches.keys();
-    await Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key)));
+    if (SCOPE_PATH !== "/") await caches.delete(CACHE_NAME);
     await self.clients.claim();
   })());
 });
@@ -21,7 +21,8 @@ self.addEventListener("message", (event) => {
 });
 
 function isCacheableMediaRequest(request) {
-  if (request.method !== "GET") return false;
+  // The shared private origin requires a fresh authorization check for every asset.
+  if (SCOPE_PATH !== "/" || request.method !== "GET") return false;
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return false;
   if (!url.searchParams.has("v")) return false;

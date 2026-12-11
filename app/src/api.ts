@@ -11,7 +11,7 @@ function clearMediaCache(): void {
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const isFormData = typeof FormData !== "undefined" && options.body instanceof FormData;
-  const response = await fetch(path, {
+  const response = await fetch(import.meta.env.BASE_URL + path.slice(1), {
     ...options,
     headers: options.body && !isFormData
       ? { "content-type": "application/json", ...(options.headers ?? {}) }
@@ -66,7 +66,7 @@ export const api = {
     return (await request<{ items: ItemRecord[] }>("/api/items/reorder", { method: "POST", body: JSON.stringify({ itemIds }) })).items;
   },
   updateItemKeepalive(id: string, patch: { title: string; note: string; tags: string[] }): void {
-    void fetch(`/api/items/${id}`, {
+    void fetch(`${import.meta.env.BASE_URL}api/items/${id}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(patch),
@@ -111,7 +111,7 @@ export const api = {
     return (await request<{ asset: AssetRecord }>(`/api/assets/${assetId}`, { method: "PATCH", body: JSON.stringify(layout) })).asset;
   },
   exportUrl(assetIds: string[]): string {
-    return `/api/export?ids=${assetIds.map(encodeURIComponent).join(",")}`;
+    return `${import.meta.env.BASE_URL}api/export?ids=${assetIds.map(encodeURIComponent).join(",")}`;
   },
   async moveAsset(assetId: string, targetItemId: string | null): Promise<AssetRecord> {
     return (await request<{ asset: AssetRecord }>(`/api/assets/${assetId}`, { method: "PATCH", body: JSON.stringify({ targetItemId }) })).asset;

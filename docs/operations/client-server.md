@@ -61,3 +61,7 @@ TASTE_HOME=/path/to/runtime node dist-node/server/maintenance.js regenerate-prev
 ```bash
 TASTE_HOME="$(mktemp -d)" TASTE_PORT=14178 node dist-node/server/index.js
 ```
+
+## 部署到 Lab 统一登录入口
+
+由入口验证浏览器会话及命令行密钥，后端只接受回环代理转发的可信客户端凭据。部署到子路径时将 TASTE_PUBLIC_URL 设为完整外部地址（含路径），构建和运行进程读取同一份环境配置。标准 pnpm build 会从 TASTE_PUBLIC_URL 取出子路径。Mac 的 Lab 配置使用 keychain 字段和受信任的公网 URL，由 lab key 写入。云端继续使用本服务分配的 TASTE_TOKEN。

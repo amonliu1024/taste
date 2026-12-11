@@ -8,7 +8,7 @@ document.addEventListener("dragstart", (event) => event.preventDefault());
 
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+    navigator.serviceWorker.register(import.meta.env.BASE_URL + "sw.js").catch(() => undefined);
   });
 }
 

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 
 export interface ClientConfig {
@@ -26,7 +27,14 @@ export function configuration(): ClientConfig {
     throw new Error("TASTE_CONFIG 指定的客户端配置不存在。");
   }
   const url = process.env.TASTE_URL ?? file.url;
-  const token = process.env.TASTE_TOKEN ?? file.token;
+  let token = process.env.TASTE_TOKEN ?? file.token;
+  let tokenSource = process.env.TASTE_TOKEN !== undefined ? "TASTE_TOKEN" : path;
+  if (!token && file.keychain === "amon-lab" && url === "https://lab.amonliu.art/taste") {
+    const key = spawnSync("/usr/bin/security", ["find-generic-password", "-s", "lab.amonliu.art", "-a", "personal-cli", "-w"], { encoding: "utf8" });
+    if (key.status !== 0) throw new Error("未找到 Lab 命令行密钥，请在 Lab 换发并保存到钥匙串。");
+    token = key.stdout.trim();
+    tokenSource = "macOS 钥匙串";
+  }
   if (typeof url !== "string" || !url || typeof token !== "string" || !token.trim()) {
     throw new Error("请配置服务器 url 和 token：使用 ~/.config/taste/client.json，或 TASTE_URL / TASTE_TOKEN。客户端不会创建本地库。");
   }
@@ -39,7 +47,7 @@ export function configuration(): ClientConfig {
   if (/[\r\n]/.test(token)) throw new Error("客户端凭据格式无效。");
   return { url: parsed.href.replace(/\/+$/, ""), token, path, sources: {
     url: process.env.TASTE_URL !== undefined ? "TASTE_URL" : path,
-    token: process.env.TASTE_TOKEN !== undefined ? "TASTE_TOKEN" : path,
+    token: tokenSource,
   } };
 }
 

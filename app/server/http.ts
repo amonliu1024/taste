@@ -37,9 +37,15 @@ function sendJson(response: ServerResponse, status: number, payload: string | Bu
   response.end(payload);
 }
 
-function json(response: ServerResponse, status: number, value: unknown): void {
-  sendJson(response, status, JSON.stringify(value));
+function responseJson(value: unknown, publicPath: string): string {
+  if (!publicPath) return JSON.stringify(value);
+  return JSON.stringify(value, (key, field) => {
+    if (typeof field === "string" && assetUrls.has(key) && /^\/(media|html)\//.test(field)) return publicPath + field;
+    return field;
+  });
 }
+
+const assetUrls = new Set(["originalUrl", "previewUrl", "thumbUrl", "htmlUrl"]);
 
 const gzipAsync = promisify(gzip);
 const MIN_GZIP_BYTES = 4 * 1024;
@@ -64,8 +70,8 @@ function etagMatches(header: string | undefined, etag: string): boolean {
   });
 }
 
-async function sendItemList(request: IncomingMessage, response: ServerResponse, value: unknown): Promise<void> {
-  const payload = JSON.stringify(value);
+async function sendItemList(request: IncomingMessage, response: ServerResponse, value: unknown, publicPath: string): Promise<void> {
+  const payload = responseJson(value, publicPath);
   const etag = `"${createHash("sha256").update(payload).digest("hex").slice(0, 16)}"`;
   const headers: OutgoingHttpHeaders = {
     vary: "Accept-Encoding",
@@ -147,12 +153,12 @@ function serveFile(
   options: { etag?: string; skipConditional?: boolean } = {},
 ): void {
   if (!existsSync(path)) {
-    json(response, 404, { error: "文件不存在。" });
+    sendJson(response, 404, JSON.stringify({ error: "文件不存在。" }));
     return;
   }
   const stats = statSync(path);
   if (!stats.isFile()) {
-    json(response, 404, { error: "文件不存在。" });
+    sendJson(response, 404, JSON.stringify({ error: "文件不存在。" }));
     return;
   }
   const etag = options.etag ?? `W/"${stats.size}-${Math.trunc(stats.mtimeMs)}"`;
@@ -185,8 +191,11 @@ export interface TasteHttpServer {
 export function createTasteHttpServer(options: { home?: string; webRoot?: string; publicUrl?: string; clients?: Record<string, string> } = {}): TasteHttpServer {
   if (options.publicUrl && !options.clients) throw new Error("对外服务必须配置客户端凭据文件 TASTE_CLIENTS_FILE。");
   const access = new Access(options.clients);
-  const store = new LibraryStore(options.home);
   const publicUrl = options.publicUrl ? new URL(options.publicUrl) : null;
+  const store = new LibraryStore(options.home);
+  const publicPath = publicUrl?.pathname.replace(/\/+$/, "") ?? "";
+  const json = (response: ServerResponse, status: number, value: unknown) =>
+    sendJson(response, status, responseJson(value, publicPath));
   const webRoot = options.webRoot ?? join(process.cwd(), "dist");
   const server = createServer(async (request, response) => {
     const method = request.method ?? "GET";
@@ -332,7 +341,7 @@ export function createTasteHttpServer(options: { home?: string; webRoot?: string
         return;
       }
       if (method === "GET" && path === "/api/items") {
-        await sendItemList(request, response, { items: store.listItems(url.searchParams.get("q") ?? "") });
+        await sendItemList(request, response, { items: store.listItems(url.searchParams.get("q") ?? "") }, publicPath);
         return;
       }
       if (method === "POST" && path === "/api/items") {

@@ -392,7 +392,7 @@ export default function App() {
     <>
       <div className="app-shell" hidden={selected !== null}>
         <header className="topbar">
-          <a className="wordmark" href="/" aria-label="Taste 首页"><img src="/taste-mark.svg?v=2" alt="" /></a>
+          <a className="wordmark" href={import.meta.env.BASE_URL} aria-label="Taste 首页"><img src={import.meta.env.BASE_URL + "taste-mark.svg?v=2"} alt="" /></a>
           <div className="search-wrap">
             <SearchIcon />
             <input id="library-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={websitesOnly ? "搜索网站标题、备注或网址" : "搜索标题、备注或标签"} autoComplete="off" />
