@@ -1,22 +1,16 @@
 # 客户端连接与服务维护
 
-Taste 客户端只连接服务器。本机与云端 Agent 使用同一份客户端；缺少配置、凭据错误或断线时直接报错。SQLite、素材、缩略图和服务进程都由服务器持有。
+Taste 客户端只连接服务器。缺少配置、凭据错误或断线时直接报错。SQLite、素材、缩略图和服务进程都由服务器持有。
 
 ## 安装和连接
 
 源码在 `app/` 完成 `pnpm build` 后，运行 `sh scripts/install-client.sh`。安装器将已构建的客户端复制到 `~/.local/share/taste-client`，并将命令链接到 `~/.local/bin/taste`。日常运行只需要 Node.js 22.13 以上版本，不依赖源码目录、pnpm、预览依赖或服务器程序。
 
-管理员可运行 `sh scripts/package-client.sh /tmp/taste-client.tar.gz` 生成固定清单的分发包；本地与云端解包后都运行其中的 `scripts/install-client.sh`。包内只有客户端、安装入口和说明。`TASTE_CLIENT_DIR`、`TASTE_BIN_DIR` 可指定安装位置。
+管理员可运行 `sh scripts/package-client.sh /tmp/taste-client.tar.gz` 生成固定清单的分发包；解包后运行其中的 `scripts/install-client.sh`。包内只有客户端、安装入口和说明。`TASTE_CLIENT_DIR`、`TASTE_BIN_DIR` 可指定安装位置。
 
-将服务器完整地址和管理员分配的凭据保存到仓外 `~/.config/taste/client.json`：
+在 Mac 上，从 Lab 账户页换发个人密钥，运行 `lab key` 将它保存到钥匙串。客户端配置保存在仓外的 `~/.config/taste/client.json`。
 
-```json
-{"url":"https://lab.example.ts.net:10000","token":"<管理员分配的客户端凭据>"}
-```
-
-配置目录权限设为 700，文件权限设为 600。`TASTE_CONFIG` 可指定配置路径；`TASTE_URL` 和 `TASTE_TOKEN` 分别覆盖字段。地址必须是 HTTPS，隔离测试服务允许回环 HTTP；地址中不能包含用户名、密码、查询参数或片段。云端通过环境变量提供地址，通过受保护的凭据设置提供 Token。
-
-运行 `taste config` 查看地址、配置来源和凭据是否就绪，输出不会显示 Token。`taste doctor` 或 `taste status` 检查连接和鉴权；失败时以非零状态退出。`taste` 或 `taste open` 打开网页；网页首次输入访问凭据后保存 30 天会话，Token 撤销或更换后原会话失效。
+运行 `taste config` 查看地址、配置来源和凭据是否就绪，输出不会显示 Token。`taste doctor` 或 `taste status` 检查连接和鉴权；失败时以非零状态退出。`taste` 或 `taste open` 打开网页；网页登录由 Lab 管理，可选择记住登录 30 天。
 
 `start`、`stop`、`regenerate-previews` 已退出客户端。开发与测试通过独立服务入口运行，使用显式的临时 `TASTE_HOME`，客户端仍经 HTTP 连接该隔离服务。
 
@@ -35,16 +29,16 @@ taste --request-id <原 UUID> import ./reference.png
 
 ## 服务端凭据与更新
 
-服务继续监听回环地址，经 Tailscale 私有 HTTPS 的现有地址访问。在仓外创建权限 600 的客户端凭据 JSON，由 `TASTE_CLIENTS_FILE` 指向它，内容是客户端名称到 Token 的映射，例如 `local`、`cloud`。每个 Token 独立且至少 32 字符，用安全随机源生成；凭据不写进代码、提交或日志。
+服务继续监听回环地址，经 Lab 的 HTTPS 入口访问。在仓外创建权限 600 的客户端凭据 JSON，由 `TASTE_CLIENTS_FILE` 指向它，内容是客户端名称到 Token 的映射，Lab 使用 `local`。每个 Token 独立且至少 32 字符，用安全随机源生成；凭据不写进代码、提交或日志。
 
 ```ini
-Environment=TASTE_PUBLIC_URL=https://lab.example.ts.net:10000
+Environment=TASTE_PUBLIC_URL=https://lab.amonliu.art/taste
 Environment=TASTE_CLIENTS_FILE=/etc/taste/clients.json
 ```
 
 配置了对外地址而缺少凭据时，服务拒绝启动。除仅返回存活状态的 `/api/health` 外，API、原图、预览、HTML 和导出都要求 Bearer Token 或浏览器会话；网页会话使用 HttpOnly、SameSite=Strict Cookie，对外 HTTPS 时附加 Secure。来源检查继续生效；浏览器提交凭据不进入 URL。
 
-上线前先取得刘顺确认，再运行 `taste backup lab`，留存一致数据库快照。构建、重启后核对服务器提交和健康状态；服务器地址和 Tailscale 端口保持现有值。服务进程和日志由 systemd 管理。
+上线前先取得刘顺确认，再运行 `taste backup lab`，留存一致数据库快照。构建、重启后核对服务器提交和健康状态；核对 Lab 入口的网页与客户端。服务进程和日志由 systemd 管理。
 
 ## 备份和恢复
 
@@ -64,4 +58,4 @@ TASTE_HOME="$(mktemp -d)" TASTE_PORT=14178 node dist-node/server/index.js
 
 ## 部署到 Lab 统一登录入口
 
-由入口验证浏览器会话及命令行密钥，后端只接受回环代理转发的可信客户端凭据。部署到子路径时将 TASTE_PUBLIC_URL 设为完整外部地址（含路径），构建和运行进程读取同一份环境配置。标准 pnpm build 会从 TASTE_PUBLIC_URL 取出子路径。Mac 的 Lab 配置使用 keychain 字段和受信任的公网 URL，由 lab key 写入。云端继续使用本服务分配的 TASTE_TOKEN。
+由入口验证浏览器会话及命令行密钥，后端只接受回环代理转发的可信客户端凭据。部署到子路径时将 TASTE_PUBLIC_URL 设为完整外部地址（含路径），构建和运行进程读取同一份环境配置。标准 pnpm build 会从 TASTE_PUBLIC_URL 取出子路径。Mac 的 Lab 配置使用 keychain 字段和受信任的公网 URL，由 lab key 写入。
