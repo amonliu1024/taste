@@ -1,5 +1,21 @@
+@font-face {
+  font-family: "Maple Mono NF CN";
+  src: local("MapleMono-NF-CN-Regular"), local("Maple Mono NF CN Regular"),
+    url("./fonts/MapleMono-NF-CN-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-display: optional;
+}
+
+@font-face {
+  font-family: "Maple Mono NF CN";
+  src: local("MapleMono-NF-CN-Medium"), local("Maple Mono NF CN Medium"),
+    url("./fonts/MapleMono-NF-CN-Medium.woff2") format("woff2");
+  font-weight: 500 600;
+  font-display: optional;
+}
+
 :root {
-  font-family: "Anthropic Serif Text", "Iowan Old Style", "Times New Roman", serif;
+  font-family: "Maple Mono NF CN", ui-monospace, monospace;
   color: #1b1b1a;
   background: #fcfcfb;
   font-synthesis: none;
