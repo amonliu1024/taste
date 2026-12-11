@@ -8,7 +8,7 @@ Taste 是一个单人、Agent 友好的视觉内容库，部署在自己的服�
 
 Taste 把图片和单体 HTML 收进统一 Runtime：用极简素材墙浏览，用无限画布查看和整理内容组，标题、备注、标签、素材归属和画布布局全是真实持久化数据——不是浏览器缓存，也不是一份会飘的 JSON。同一套数据有一个完整的 CLI，所以「帮我把这半年攒的仪表盘参考归到一组、加上标签」是一句话能交出去的活。
 
-单人自用，日常可用。服务不对外监听，只从一个 systemd 套接字接收入口转来的请求；登录和命令行密钥都由前面的入口（amon-lab 的 Lab）验证，Taste 本身不做鉴权。数据只在服务器上保存一份，用 `taste backup` 手动把它拉回本机备份。
+单人自用，日常可用。服务不对外监听，只从一个 systemd 套接字接收入口转来的请求；登录和命令行密钥都由前面的入口（amon-lab 的 Lab）验证，Taste 本身不做鉴权。数据只在服务器上保存一份，用 `lab taste backup` 手动把它拉回本机备份。
 
 ## 主要能力
 
@@ -17,7 +17,7 @@ Taste 把图片和单体 HTML 收进统一 Runtime：用极简素材墙浏览，
 - 在网页新建时粘贴网址；网站收藏在形态目录最右侧的「网站」独立视图里浏览和搜索，不进素材墙。卡片上的 ↗ 可打开原站。
 - 在无限画布上平移、缩放、多选、框选、对齐、调整尺寸和重新排布素材。
 - 在内容组、暂存区和废纸篓之间移动素材；永久删除需要二次确认。
-- 通过 `taste` CLI 使用与浏览器相同的导入、查询、编辑和文件生命周期能力。
+- 通过 `lab taste` CLI 使用与浏览器相同的导入、查询、编辑和文件生命周期能力。
 - 使用 SHA-256 拒绝重复文件，Runtime、SQLite、缩略图和日志始终位于 Git 仓库之外。
 
 ## 系统要求
@@ -66,21 +66,21 @@ git pull --ff-only && cd app && pnpm install --frozen-lockfile && pnpm build && 
 ## 典型用法
 
 ```bash
-taste list
-taste search "编辑感"
-taste create --title "待补素材" --note "稍后整理" --tag 待整理
-taste import ./a.png ./b.png --title "同一组参考" --tag UI
-taste import ./demo.html --copy
-taste link add https://example.com --note "首页版式" --tag 版式
-taste link recapture <item-id>
-taste tags
-taste update <item-id> --title "新标题" --tags "UI,仪表盘"
-taste update <item-id> --url ""
-taste asset move <asset-id> <item-id|staged>
-taste asset rename <asset-id> "新名称"
-taste asset crop <asset-id> off
-taste layout <asset-id> --x 10 --y 20 --width 420 --height 300
-taste trash empty --permanently
+lab taste list
+lab taste search "编辑感"
+lab taste create --title "待补素材" --note "稍后整理" --tag 待整理
+lab taste import ./a.png ./b.png --title "同一组参考" --tag UI
+lab taste import ./demo.html --copy
+lab taste link add https://example.com --note "首页版式" --tag 版式
+lab taste link recapture <item-id>
+lab taste tags
+lab taste update <item-id> --title "新标题" --tags "UI,仪表盘"
+lab taste update <item-id> --url ""
+lab taste asset move <asset-id> <item-id|staged>
+lab taste asset rename <asset-id> "新名称"
+lab taste asset crop <asset-id> off
+lab taste layout <asset-id> --x 10 --y 20 --width 420 --height 300
+lab taste trash empty --permanently
 ```
 
 ### 备份与恢复
@@ -90,11 +90,11 @@ lab taste backup                          # 经 ssh lab 备份到 ~/Backups/amon
 lab taste backup --to /Volumes/Disk/taste
 ```
 
-`taste backup` 通过 SSH 在服务器上用 SQLite 在线备份生成一致的数据库快照，按本地时间存为 `db/taste-YYYYMMDD-HHMMSS.sqlite`，再用 rsync 增量拉取 `files/` 与 `previews/`。素材与预览只增不删，所以任一快照都能配合同目录的文件恢复到当时的状态：把选中的快照复制为新 Runtime 的 `db/taste.sqlite`，连同 `files/`、`previews/` 放进 `TASTE_HOME` 即可。
+`lab taste backup` 通过 SSH 在服务器上用 SQLite 在线备份生成一致的数据库快照，按本地时间存为 `db/taste-YYYYMMDD-HHMMSS.sqlite`，再用 rsync 增量拉取 `files/` 与 `previews/`。素材与预览只增不删，所以任一快照都能配合同目录的文件恢复到当时的状态：把选中的快照复制为新 Runtime 的 `db/taste.sqlite`，连同 `files/`、`previews/` 放进 `TASTE_HOME` 即可。
 
 CLI 导入把文件内容上传给服务，服务端确认入库后默认删除本机源文件；需要保留原文件时传入 `--copy`。浏览器上传始终复制。导出交给浏览器下载，单个素材是原文件，多选打成一个 zip。SQLite 和 Runtime 内部路径不是公共接口。
 
-`taste link add` 接受公开的 HTTP 或 HTTPS 网址，标题默认取网页标题，失败时回退到域名。截图以普通图片入库。若首屏变化，`taste link recapture` 更新封面，旧截图可从废纸篓恢复。用 `taste update <item-id> --url <新网址>` 修改网址，传空字符串可清空。
+`lab taste link add` 接受公开的 HTTP 或 HTTPS 网址，标题默认取网页标题，失败时回退到域名。截图以普通图片入库。若首屏变化，`lab taste link recapture` 更新封面，旧截图可从废纸篓恢复。用 `lab taste update <item-id> --url <新网址>` 修改网址，传空字符串可清空。
 
 ### 让 Agent 导入
 
@@ -108,7 +108,7 @@ scripts/deploy-skills.sh
 
 ## 架构与技术栈
 
-不对外监听、由登录入口转发请求的单人应用。React 页面和 `taste` CLI 的素材查询、导入与编辑通过同一个 HTTP 服务访问数据；预览重建与备份另走本机或 SSH 路径，见 [ARCHITECTURE.md](ARCHITECTURE.md#模块)。SQLite 与 Runtime 文件不是公共接口。
+不对外监听、由登录入口转发请求的单人应用。React 页面和 `lab taste` CLI 的素材查询、导入与编辑通过同一个 HTTP 服务访问数据；预览重建与备份另走本机或 SSH 路径，见 [ARCHITECTURE.md](ARCHITECTURE.md#模块)。SQLite 与 Runtime 文件不是公共接口。
 
 `app/server/http.ts` 负责路由、请求校验和来源检查，`app/server/library.ts` 管理内容组、素材、排序、布局与文件生命周期，`app/server/preview.ts` 经 sharp 子进程生成图片预览，并用 Chrome 截取 HTML 和网站首屏，`app/server/runtime.ts` 解析并创建仓库外的 Runtime 目录。模块关系见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 

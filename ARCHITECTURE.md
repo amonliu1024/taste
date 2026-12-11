@@ -1,6 +1,6 @@
 # Architecture
 
-Taste 是一个部署在服务器上的单人应用：服务只从 systemd 套接字接收入口转来的请求，浏览器登录和命令行密钥都由前面的 Lab 入口验证，Taste 不另做鉴权。React 页面和 `taste` CLI 都通过同一个 HTTP 服务访问 `LibraryStore`；SQLite 和 Runtime 文件不作为公共接口。
+Taste 是一个部署在服务器上的单人应用：服务只从 systemd 套接字接收入口转来的请求，浏览器登录和命令行密钥都由前面的 Lab 入口验证，Taste 不另做鉴权。React 页面和 `lab taste` CLI 都通过同一个 HTTP 服务访问 `LibraryStore`；SQLite 和 Runtime 文件不作为公共接口。
 
 ## 部署拓扑
 

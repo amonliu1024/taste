@@ -15,9 +15,9 @@ import urllib.request
 import uuid
 
 HELP = """常用：
-  taste list | search <关键词> | show <内容组> | tags | staged | trash | forms
-  taste import <文件...> [--copy] [--title ...] [--note ...] [--tag ...]
-  taste --request-id <编号> <命令>   连接中断后用原编号重试同一写入
+  lab taste list | search <关键词> | show <内容组> | tags | staged | trash | forms
+  lab taste import <文件...> [--copy] [--title ...] [--note ...] [--tag ...]
+  lab taste --request-id <编号> <命令>   连接中断后用原编号重试同一写入
 
 import 与 asset add 在服务器入库后删除本机源文件，--copy 保留。"""
 
@@ -59,7 +59,7 @@ class Client:
         except (OSError, ValueError):
             if rid:
                 sys.exit(f'连接未完成，写入结果待核对。请求编号：{rid}\n'
-                         f'恢复连接后，用 taste --request-id {rid} 重试同一命令；导入源文件已保留。')
+                         f'恢复连接后，用 lab taste --request-id {rid} 重试同一命令；导入源文件已保留。')
             sys.exit('连不上 Taste 服务，请检查网络。')
 
 
@@ -134,7 +134,7 @@ def backup(host, destination):
 
 
 def parser():
-    p = argparse.ArgumentParser(prog='taste', description='查看和整理 Taste 素材库',
+    p = argparse.ArgumentParser(prog='lab taste', description='查看和整理 Taste 素材库',
                                 epilog=HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--request-id', type=uuid.UUID, help='连接中断后用原编号重试同一写入')
     sub = p.add_subparsers(dest='cmd')
@@ -232,7 +232,7 @@ def run(args, client):
             return client.call(path, 'PATCH', {'name': ' '.join(args.rest)})
         if args.action == 'crop':
             if args.rest not in (['auto'], ['off']):
-                sys.exit('用法：taste asset crop <素材> auto|off')
+                sys.exit('用法：lab taste asset crop <素材> auto|off')
             return client.call(path + '/crop', 'POST', {'enabled': args.rest == ['auto']})
         return client.call(f'{path}/{args.action}', 'POST', {})
 
