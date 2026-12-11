@@ -10,7 +10,7 @@
   font-family: "Maple Mono NF CN";
   src: local("MapleMono-NF-CN-Medium"), local("Maple Mono NF CN Medium"),
     url("./fonts/MapleMono-NF-CN-Medium.woff2") format("woff2");
-  font-weight: 500 600;
+  font-weight: 500;
   font-display: optional;
 }
 
@@ -226,7 +226,7 @@ input:focus-visible, textarea:focus-visible { border-color: var(--focus); box-sh
   backdrop-filter: blur(20px);
 }
 .drawer-head { display: flex; justify-content: space-between; align-items: flex-start; padding: 0 0 var(--space-5); }
-.drawer-head h2 { margin: 0 0 var(--space-1); font-size: 14px; font-weight: 600; }
+.drawer-head h2 { margin: 0 0 var(--space-1); font-size: 14px; font-weight: 500; }
 .drawer-head span { color: var(--muted); font-size: 12px; }
 .drawer-list { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: var(--space-2); }
 .drawer-row { display: grid; grid-template-columns: 72px 1fr auto; gap: var(--space-3); align-items: center; min-height: 72px; padding: var(--space-2); background: #fff; border: 1px solid rgba(27, 27, 26, 0.08); }
@@ -252,7 +252,7 @@ input:focus-visible, textarea:focus-visible { border-color: var(--focus); box-sh
 .modal-backdrop { position: fixed; inset: 0; z-index: 80; display: grid; place-items: center; padding: var(--space-5); background: rgba(25, 25, 23, .22); backdrop-filter: blur(4px); }
 .import-dialog { width: min(496px, 100%); max-height: 90vh; overflow: auto; padding: var(--space-6); background: #fff; box-shadow: var(--shadow); }
 .dialog-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: var(--space-5); }
-.dialog-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
+.dialog-head h2 { margin: 0; font-size: 14px; font-weight: 500; }
 .drop-area { min-height: 168px; display: grid; place-items: center; align-content: center; gap: var(--space-2); margin-bottom: var(--space-5); border: 1px dashed #d5d5cf; background: #fcfcfb; cursor: pointer; }
 .drop-area svg { width: 24px; height: 24px; }
 .drop-area strong { font-size: 14px; font-weight: 500; }
