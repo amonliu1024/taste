@@ -152,7 +152,7 @@ function output(payload: unknown): void {
 function help(): never {
   console.log(`Taste CLI
 
-  配置 ~/.config/taste/client.json 的 url、token；TASTE_CONFIG 可指定路径，
+  配置 ~/.local/share/amon-lab/config/clients.json 中的 taste 连接信息；TASTE_CONFIG 可指定路径，
   TASTE_URL / TASTE_TOKEN 可覆盖字段。客户端始终连接服务器，不启动本地库。
 
   taste / taste open        打开服务器网页

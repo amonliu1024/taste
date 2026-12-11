@@ -12,13 +12,15 @@ export interface ClientConfig {
 }
 
 export function configuration(): ClientConfig {
-  const path = resolve(process.env.TASTE_CONFIG || join(homedir(), ".config", "taste", "client.json"));
+  const path = resolve(process.env.TASTE_CONFIG || join(homedir(), ".local/share/amon-lab/config/clients.json"));
   let file: Record<string, unknown> = {};
   if (existsSync(path)) {
     try {
       const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
-      file = parsed as Record<string, unknown>;
+      const client = process.env.TASTE_CONFIG ? parsed : (parsed as Record<string, unknown>).taste ?? {};
+      if (!client || typeof client !== "object" || Array.isArray(client)) throw new Error();
+      file = client as Record<string, unknown>;
     } catch {
       throw new Error("客户端配置无法读取，请检查 TASTE_CONFIG 指向的 JSON 文件。");
     }
@@ -36,7 +38,7 @@ export function configuration(): ClientConfig {
     tokenSource = "macOS 钥匙串";
   }
   if (typeof url !== "string" || !url || typeof token !== "string" || !token.trim()) {
-    throw new Error("请配置服务器 url 和 token：使用 ~/.config/taste/client.json，或 TASTE_URL / TASTE_TOKEN。客户端不会创建本地库。");
+    throw new Error("请配置服务器 url 和 token：使用 ~/.local/share/amon-lab/config/clients.json，或 TASTE_URL / TASTE_TOKEN。客户端不会创建本地库。");
   }
   let parsed: URL;
   try { parsed = new URL(url); } catch { throw new Error("Taste 服务地址无效。"); }

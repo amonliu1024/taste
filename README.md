@@ -62,7 +62,7 @@ tailscale serve --bg --https=10000 http://127.0.0.1:4178
 git pull --ff-only && cd app && pnpm install --frozen-lockfile && pnpm build && sudo systemctl restart taste
 ```
 
-使用端运行 `sh scripts/install-client.sh` 安装已构建的客户端，在仓外 `~/.config/taste/client.json` 配置 `url`、`token`，文件权限设为 600；`TASTE_CONFIG` 可指定路径，`TASTE_URL` / `TASTE_TOKEN` 可分别覆盖字段。客户端只连接服务器，缺配置和断线都会报错，不启动本机服务。`taste config` 查看配置来源，`taste doctor` 检查连接和鉴权；网页首次输入访问凭据后继续使用素材墙与画布。服务端同时配置仓外凭据文件 `TASTE_CLIENTS_FILE`。安装分发、写入重试、凭据配置及切换步骤见[客户端连接与服务维护](docs/operations/client-server.md)。
+使用端运行 `sh scripts/install-client.sh` 安装已构建的客户端，在仓外 `~/.local/share/amon-lab/config/clients.json` 的 `taste` 项配置连接，文件权限设为 600；`TASTE_CONFIG` 可指定路径，`TASTE_URL` / `TASTE_TOKEN` 可分别覆盖字段。客户端只连接服务器，缺配置和断线都会报错，不启动本机服务。`taste config` 查看配置来源，`taste doctor` 检查连接和鉴权；网页首次输入访问凭据后继续使用素材墙与画布。服务端同时配置仓外凭据文件 `TASTE_CLIENTS_FILE`。安装分发、写入重试、凭据配置及切换步骤见[客户端连接与服务维护](docs/operations/client-server.md)。
 
 ## 典型用法
 

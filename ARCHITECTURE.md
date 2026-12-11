@@ -42,7 +42,7 @@ CLI 始终连接服务器，缺少连接配置或凭据时直接报错。开发�
 | `TASTE_PORT` | 服务 | 监听端口，默认 `4178` |
 | `TASTE_PUBLIC_URL` | 服务 | 反向代理对外的完整地址（含端口），放行该 Host 与 Origin |
 | `TASTE_CLIENTS_FILE` | 服务 | 仓外、权限 600 的客户端名称到独立 Token 的 JSON 映射 |
-| `TASTE_CONFIG` | CLI | 客户端配置文件路径，默认 `~/.config/taste/client.json` |
+| `TASTE_CONFIG` | CLI | 客户端配置文件路径，默认 `~/.local/share/amon-lab/config/clients.json` |
 | `TASTE_URL` / `TASTE_TOKEN` | CLI | 分别覆盖配置文件中的 `url` / `token` |
 
 ## Runtime

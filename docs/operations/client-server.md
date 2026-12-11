@@ -8,7 +8,7 @@ Taste 客户端只连接服务器。缺少配置、凭据错误或断线时直�
 
 管理员可运行 `sh scripts/package-client.sh /tmp/taste-client.tar.gz` 生成固定清单的分发包；解包后运行其中的 `scripts/install-client.sh`。包内只有客户端、安装入口和说明。`TASTE_CLIENT_DIR`、`TASTE_BIN_DIR` 可指定安装位置。
 
-在 Mac 上，从 Lab 账户页换发个人密钥，运行 `lab key` 将它保存到钥匙串。客户端配置保存在仓外的 `~/.config/taste/client.json`。
+在 Mac 上，从 Lab 账户页换发个人密钥，运行 `lab key` 将它保存到钥匙串。客户端配置保存在仓外的 `~/.local/share/amon-lab/config/clients.json`。
 
 运行 `taste config` 查看地址、配置来源和凭据是否就绪，输出不会显示 Token。`taste doctor` 或 `taste status` 检查连接和鉴权；失败时以非零状态退出。`taste` 或 `taste open` 打开网页；网页登录由 Lab 管理，可选择记住登录 30 天。
 
