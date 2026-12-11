@@ -137,7 +137,7 @@ test("a restored current snapshot preserves library content, files and receipts 
         { path: second, name: "second.png" },
       ],
       { tags: ["保留"] },
-      { key, client: "local", digest: "import-digest" },
+      { key, digest: "import-digest" },
     );
     const items = f.store.listItems();
     const forms = f.store.listForms();
@@ -160,8 +160,8 @@ test("a restored current snapshot preserves library content, files and receipts 
       try {
         assert.deepEqual(store.listItems(), items);
         assert.deepEqual(store.listForms(), forms);
-        assert.deepEqual(store.executeRequest(key, "local", "import-digest", () => { throw new Error("回执恢复后不得重放写入"); }), receipt);
-        assert.throws(() => store.executeRequest(key, "local", "changed-digest", () => receipt), /请求编号已用于/);
+        assert.deepEqual(store.executeRequest(key, "import-digest", () => { throw new Error("回执恢复后不得重放写入"); }), receipt);
+        assert.throws(() => store.executeRequest(key, "changed-digest", () => receipt), /请求编号已用于/);
         for (const file of files) {
           assert.deepEqual(readFileSync(store.resolveAssetPath(file.id, "original").path), file.original);
           assert.deepEqual(readFileSync(store.resolveAssetPath(file.id, "preview").path), file.preview);

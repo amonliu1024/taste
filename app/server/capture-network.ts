@@ -1,7 +1,7 @@
 import dns from "node:dns/promises";
 import http from "node:http";
 import { BlockList, createConnection, isIP, type AddressInfo, type Socket } from "node:net";
-import { HttpError } from "./auth.js";
+import { HttpError } from "./errors.js";
 
 const restrictedV4 = new BlockList();
 for (const [network, prefix] of [

@@ -13,8 +13,7 @@
     "dev": "vite --host 127.0.0.1",
     "build": "tsc -p tsconfig.server.json && tsc -b && vite build",
     "start": "node dist-node/server/index.js",
-    "taste": "node dist-node/cli/index.js",
-    "test": "pnpm build && node --test dist-node/server/*.test.js dist-node/cli/*.test.js",
+    "test": "pnpm build && node --test dist-node/server/*.test.js && python3 -m unittest discover -s ../cli",
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {

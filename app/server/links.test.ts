@@ -149,7 +149,12 @@ test("Chrome captures a public destination through the proxy, and recapture repl
   assert.deepEqual([oldCapture.kind, oldCapture.width, oldCapture.height, oldCapture.hasPreview], ["image", 1440, 900, true]);
   // 页面四周是纯色留白，网站截图仍保持完整首屏，不做自动去边。
   assert.equal(oldCapture.crop, null);
-  const manual = await write("/api/import/uploads", { itemId: failed.item.id, files: [{ name: "manual.png", data: PIXEL }] });
+  const form = new FormData();
+  form.append("itemId", failed.item.id);
+  form.append("files", new Blob([Buffer.from(PIXEL, "base64")]), "manual.png");
+  const uploaded = await fetch(`http://127.0.0.1:${port}/api/import/uploads`, { method: "POST", body: form });
+  assert.ok(uploaded.ok, await uploaded.clone().text());
+  const manual = await uploaded.json() as { item: { assets: Array<{ id: string; name: string }> } };
   const manualId = manual.item.assets.find(({ name }) => name === "manual.png")?.id;
   assert.ok(manualId);
 

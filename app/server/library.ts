@@ -24,7 +24,7 @@ import {
   type CropBox,
 } from "./preview.js";
 import sharp from "sharp";
-import { HttpError } from "./auth.js";
+import { HttpError } from "./errors.js";
 import { normalizeWebsite, resolveWebsite } from "./capture-network.js";
 import { ensureRuntime, getRuntimePaths, type RuntimePaths } from "./runtime.js";
 
@@ -35,7 +35,6 @@ const IMAGE_CONCURRENCY = 4;
 const CURRENT_SCHEMA = `
       CREATE TABLE IF NOT EXISTS request_receipts (
         id TEXT PRIMARY KEY,
-        client TEXT NOT NULL,
         digest TEXT NOT NULL,
         result TEXT NOT NULL,
         created_at TEXT NOT NULL
@@ -172,7 +171,6 @@ export interface ImportSource {
 
 export interface MutationRequest {
   key: string | string[] | undefined;
-  client: string;
   digest: string;
 }
 
@@ -296,20 +294,20 @@ export class LibraryStore {
     this.db.close();
   }
 
-  executeRequest(key: MutationRequest["key"], client: string, digest: string, action: () => MutationResult, atomic = false): MutationResult {
+  executeRequest(key: MutationRequest["key"], digest: string, action: () => MutationResult, atomic = false): MutationResult {
     if (key === undefined && !atomic) return action();
     this.db.exec("BEGIN IMMEDIATE");
     const effects = { rollback: [] as Array<() => void>, commit: [] as Array<() => void> };
     this.effects = effects;
     let result: MutationResult;
     try {
-      const previous = this.requestReceipt({ key, client, digest });
+      const previous = this.requestReceipt({ key, digest });
       if (previous) result = previous;
       else {
         result = action();
         if (typeof key === "string") {
-          this.db.prepare("INSERT INTO request_receipts (id, client, digest, result, created_at) VALUES (?, ?, ?, ?, ?)")
-            .run(key, client, digest, JSON.stringify(result), now());
+          this.db.prepare("INSERT INTO request_receipts (id, digest, result, created_at) VALUES (?, ?, ?, ?)")
+            .run(key, digest, JSON.stringify(result), now());
         }
       }
       this.db.exec("COMMIT");
@@ -327,14 +325,14 @@ export class LibraryStore {
     return result;
   }
 
-  private requestReceipt({ key, client, digest }: MutationRequest): MutationResult | undefined {
+  private requestReceipt({ key, digest }: MutationRequest): MutationResult | undefined {
     if (key === undefined) return;
     if (typeof key !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key)) {
       throw new HttpError(400, "请求编号必须是 UUID。");
     }
-    const previous = this.db.prepare("SELECT client, digest, result FROM request_receipts WHERE id = ?").get(key) as DbRow | undefined;
+    const previous = this.db.prepare("SELECT digest, result FROM request_receipts WHERE id = ?").get(key) as DbRow | undefined;
     if (!previous) return;
-    if (previous.client !== client || previous.digest !== digest) throw new HttpError(409, "请求编号已用于其他客户端或其他内容，请使用新编号。");
+    if (previous.digest !== digest) throw new HttpError(409, "请求编号已用于其他内容，请使用新编号。");
     return JSON.parse(String(previous.result)) as MutationResult;
   }
 
@@ -515,7 +513,7 @@ export class LibraryStore {
     if (receipt) return receipt;
     const url = patch.url?.trim() ? normalizeWebsite(patch.url) : null;
     if (url) await resolveWebsite(new URL(url));
-    return this.executeRequest(request.key, request.client, request.digest, () => ({
+    return this.executeRequest(request.key, request.digest, () => ({
       status: 200, body: { item: this.updateItem(id, { ...patch, url }) },
     }));
   }
@@ -596,7 +594,7 @@ export class LibraryStore {
           prepared = await this.prepareAssetAsync({ path, name, sha256: hash, moveFromIncoming: true }, 0, { skipCrop: true });
         }
       }
-      return this.executeRequest(request.key, request.client, request.digest, () => ({
+      return this.executeRequest(request.key, request.digest, () => ({
         status, body: apply(prepared, duplicateAssetId, capture?.title ?? "", target.hostname),
       }), true);
     } finally {
@@ -764,7 +762,7 @@ export class LibraryStore {
     };
 
     if (request) {
-      const result = this.executeRequest(request.key, request.client, request.digest, () => ({
+      const result = this.executeRequest(request.key, request.digest, () => ({
         status: 200,
         body: { asset: write() },
       }));
@@ -1101,9 +1099,9 @@ export class LibraryStore {
         body: { item: this.commitPreparedAssets(prepared, options) },
       });
       if (request) {
-        return this.executeRequest(request.key, request.client, request.digest, commit, true) as { status: number; body: { item: ItemRecord } };
+        return this.executeRequest(request.key, request.digest, commit, true) as { status: number; body: { item: ItemRecord } };
       }
-      return this.executeRequest(undefined, "local", "", commit, true) as { status: number; body: { item: ItemRecord } };
+      return this.executeRequest(undefined, "", commit, true) as { status: number; body: { item: ItemRecord } };
     } finally {
       // 提交成功后 incomingFile/incomingPreview/incomingThumb 已被 rename 走；
       // 失败或命中已有幂等回执时，这里会清掉未落库的临时文件。

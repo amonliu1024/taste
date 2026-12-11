@@ -1,13 +1,13 @@
-import { createReadStream, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from "node:http";
-import { basename, extname, join, normalize } from "node:path";
+import { extname, join, normalize } from "node:path";
 import type { AddressInfo } from "node:net";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { gzip } from "node:zlib";
 import { LibraryStore, type MediaVariant } from "./library.js";
 import { zipFiles } from "./zip.js";
-import { Access, HttpError, LOGIN_PAGE } from "./auth.js";
+import { HttpError } from "./errors.js";
 import { parseMultipartUpload } from "./multipart.js";
 
 type Json = Record<string, unknown>;
@@ -114,31 +114,10 @@ async function body(request: IncomingMessage, limit = 90 * 1024 * 1024): Promise
   return parsed as Json;
 }
 
-// 服务只监听回环地址；经反向代理（如 tailscale serve）访问时，只额外放行配置的公开地址。
-function assertAllowedRequest(request: IncomingMessage, publicUrl: URL | null): void {
-  const host = request.headers.host;
-  if (!host) throw new Error("请求缺少 Host。 ");
-  let hostname: string;
-  try {
-    hostname = new URL(`http://${host}`).hostname;
-  } catch {
-    throw new Error("请求 Host 无效。 ");
-  }
-  const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(hostname);
-  if (!loopback && hostname !== publicUrl?.hostname) {
-    throw new Error("Taste 只接受本机回环地址或配置的公开地址。 ");
-  }
-
+// 入口已完成登录；浏览器写入只接受本站来源，挡住同站其他子域名发起的请求。
+function assertSameOrigin(request: IncomingMessage, publicUrl: URL | null): void {
   const origin = request.headers.origin;
-  if (!origin) return;
-  let parsedOrigin: URL;
-  try {
-    parsedOrigin = new URL(origin);
-  } catch {
-    throw new Error("拒绝无效来源。 ");
-  }
-  const sameLoopbackOrigin = loopback && parsedOrigin.protocol === "http:" && parsedOrigin.host === host;
-  if (!sameLoopbackOrigin && parsedOrigin.origin !== publicUrl?.origin) throw new Error("拒绝跨来源写入。 ");
+  if (origin && origin !== (publicUrl?.origin ?? `http://${request.headers.host}`)) throw new HttpError(403, "拒绝跨来源写入。");
 }
 
 function match(path: string, pattern: RegExp): RegExpMatchArray | null {
@@ -183,14 +162,12 @@ function serveFile(
 }
 
 export interface TasteHttpServer {
-  listen(port?: number, host?: string): Promise<AddressInfo>;
+  listen(target?: number | { fd: number }): Promise<AddressInfo>;
   close(): Promise<void>;
   store: LibraryStore;
 }
 
-export function createTasteHttpServer(options: { home?: string; webRoot?: string; publicUrl?: string; clients?: Record<string, string> } = {}): TasteHttpServer {
-  if (options.publicUrl && !options.clients) throw new Error("对外服务必须配置客户端凭据文件 TASTE_CLIENTS_FILE。");
-  const access = new Access(options.clients);
+export function createTasteHttpServer(options: { home?: string; webRoot?: string; publicUrl?: string } = {}): TasteHttpServer {
   const publicUrl = options.publicUrl ? new URL(options.publicUrl) : null;
   const store = new LibraryStore(options.home);
   const publicPath = publicUrl?.pathname.replace(/\/+$/, "") ?? "";
@@ -200,40 +177,9 @@ export function createTasteHttpServer(options: { home?: string; webRoot?: string
   const server = createServer(async (request, response) => {
     const method = request.method ?? "GET";
     try {
-      assertAllowedRequest(request, publicUrl);
-      const url = new URL(request.url ?? "/", `http://${request.headers.host}`);
+      assertSameOrigin(request, publicUrl);
+      const url = new URL(request.url ?? "/", "http://taste");
       const path = decodeURIComponent(url.pathname);
-
-      if (path === "/auth" && method === "POST") {
-        if (request.headers["content-type"] !== "application/x-www-form-urlencoded") throw new HttpError(400, "请通过访问页面提交凭据。");
-        const chunks: Buffer[] = [];
-        let size = 0;
-        for await (const chunk of request) {
-          size += chunk.length;
-          if (size > 4096) throw new HttpError(413, "凭据过长。");
-          chunks.push(Buffer.from(chunk));
-        }
-        const token = new URLSearchParams(Buffer.concat(chunks).toString("utf8")).get("token") ?? "";
-        const cookie = access.session(token, publicUrl?.protocol === "https:");
-        response.writeHead(303, { location: "/", "set-cookie": cookie, "cache-control": "no-store" });
-        response.end();
-        return;
-      }
-      // Liveness stays usable by the existing deployment check; no Runtime details leak.
-      if (method === "GET" && path === "/api/health" && !request.headers.authorization && !request.headers.cookie) {
-        json(response, 200, { ok: true });
-        return;
-      }
-      let client: string;
-      try { client = access.authenticate(request); }
-      catch (error) {
-        if (method === "GET" && path === "/") {
-          response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'", "referrer-policy": "same-origin" });
-          response.end(LOGIN_PAGE);
-          return;
-        }
-        throw error;
-      }
 
       const key = request.headers["idempotency-key"];
       const replyMutation = (result: { status: number; body: unknown }) => {
@@ -241,85 +187,21 @@ export function createTasteHttpServer(options: { home?: string; webRoot?: string
         json(response, result.status, result.body);
       };
 
-      // 文件上传支持 multipart/form-data（零 Base64 膨胀、流式落盘）与旧版 JSON Base64 两种格式。
       if (method === "POST" && path === "/api/import/uploads") {
-        const contentType = request.headers["content-type"] ?? "";
-        if (contentType.toLowerCase().startsWith("multipart/form-data")) {
-          const parsed = await parseMultipartUpload(request, store.paths.incoming);
-          try {
-            const digest = createHash("sha256").update(JSON.stringify([
-              method,
-              path,
-              {
-                title: parsed.title,
-                note: parsed.note,
-                tags: parsed.tags,
-                itemId: parsed.itemId,
-                files: parsed.files.map((file) => [file.name, file.sha256]),
-              },
-            ])).digest("hex");
-            const result = await store.importUploadsWithReceipt(
-              parsed.files.map((file) => ({
-                name: file.name,
-                path: file.path,
-                sha256: file.sha256,
-                moveFromIncoming: true,
-              })),
-              {
-                title: parsed.title,
-                note: parsed.note,
-                tags: parsed.tags,
-                itemId: parsed.itemId,
-              },
-              { key, client, digest },
-            );
-            replyMutation(result);
-          } finally {
-            rmSync(parsed.dir, { recursive: true, force: true });
-          }
-          return;
-        }
-
-        const input = await body(request);
-        const files = Array.isArray(input.files) ? input.files.map((file) => {
-          const candidate = file as Json;
-          return { name: String(candidate.name ?? ""), data: String(candidate.data ?? "") };
-        }) : [];
-        const uploadDir = join(store.paths.incoming, `upload-${randomUUID()}`);
-        mkdirSync(uploadDir, { recursive: true, mode: 0o700 });
+        const parsed = await parseMultipartUpload(request, store.paths.incoming);
         try {
-          const sources = files.map((file, index) => {
-            const safeName = basename(file.name).replace(/[\u0000-\u001f/\\]/g, "").trim() || "untitled";
-            const filePath = join(uploadDir, `${index}-${safeName}`);
-            const buffer = Buffer.from(file.data, "base64");
-            const fileHash = createHash("sha256").update(buffer).digest("hex");
-            writeFileSync(filePath, buffer, { mode: 0o600 });
-            return { name: file.name, path: filePath, sha256: fileHash, moveFromIncoming: true };
-          });
+          const fields = { title: parsed.title, note: parsed.note, tags: parsed.tags, itemId: parsed.itemId };
           const digest = createHash("sha256").update(JSON.stringify([
-            method,
-            path,
-            {
-              title: input.title === undefined ? undefined : String(input.title),
-              note: input.note === undefined ? undefined : String(input.note),
-              tags: Array.isArray(input.tags) ? input.tags.map(String) : [],
-              itemId: input.itemId ? String(input.itemId) : undefined,
-              files: sources.map((source) => [source.name, source.sha256]),
-            },
+            method, path, { ...fields, files: parsed.files.map((file) => [file.name, file.sha256]) },
           ])).digest("hex");
           const result = await store.importUploadsWithReceipt(
-            sources,
-            {
-              title: input.title === undefined ? undefined : String(input.title),
-              note: input.note === undefined ? undefined : String(input.note),
-              tags: Array.isArray(input.tags) ? input.tags.map(String) : [],
-              itemId: input.itemId ? String(input.itemId) : undefined,
-            },
-            { key, client, digest },
+            parsed.files.map((file) => ({ name: file.name, path: file.path, sha256: file.sha256, moveFromIncoming: true })),
+            fields,
+            { key, digest },
           );
           replyMutation(result);
         } finally {
-          rmSync(uploadDir, { recursive: true, force: true });
+          rmSync(parsed.dir, { recursive: true, force: true });
         }
         return;
       }
@@ -327,9 +209,9 @@ export function createTasteHttpServer(options: { home?: string; webRoot?: string
       const input = (["POST", "PATCH"].includes(method) || (method === "DELETE" && (Number(request.headers["content-length"]) > 0 || request.headers["transfer-encoding"]))) ? await body(request) : {};
       const digest = createHash("sha256").update(JSON.stringify([method, path, input])).digest("hex");
       const mutate = (status: number, action: () => unknown) => {
-        replyMutation(store.executeRequest(key, client, digest, () => ({ status, body: action() })));
+        replyMutation(store.executeRequest(key, digest, () => ({ status, body: action() })));
       };
-      const mutation = { key, client, digest };
+      const mutation = { key, digest };
 
       if (method === "GET" && path === "/api/health") {
         json(response, 200, { ok: true });
@@ -540,13 +422,15 @@ export function createTasteHttpServer(options: { home?: string; webRoot?: string
 
   return {
     store,
-    listen(port = 4178, host = "127.0.0.1") {
+    listen(target = 4178) {
       return new Promise((resolve, reject) => {
         server.once("error", reject);
-        server.listen(port, host, () => {
+        const done = () => {
           server.off("error", reject);
           resolve(server.address() as AddressInfo);
-        });
+        };
+        if (typeof target === "number") server.listen(target, "127.0.0.1", done);
+        else server.listen(target, done);
       });
     },
     close() {

@@ -1,0 +1,10 @@
+[Unit]
+Description=Taste API socket for the Lab entry
+
+[Socket]
+ListenStream=/run/taste.sock
+SocketGroup=amon-web
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target

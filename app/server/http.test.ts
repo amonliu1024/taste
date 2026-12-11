@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { request as httpRequest } from "node:http";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { createTasteHttpServer } from "./http.js";
@@ -10,18 +9,15 @@ import { createTasteHttpServer } from "./http.js";
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
 const PNG_OTHER = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nWQAAAAASUVORK5CYII=", "base64");
 
-function requestWithHost(port: number, path: string, host: string, origin?: string): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const request = httpRequest({ hostname: "127.0.0.1", port, path, method: origin ? "POST" : "GET", headers: {
-      host, authorization: `Bearer ${"t".repeat(32)}`,
-      ...(origin ? { origin, "content-type": "application/json", "content-length": "2" } : {}),
-    } }, (response) => {
-      response.resume();
-      response.on("end", () => resolve(response.statusCode ?? 0));
-    });
-    request.on("error", reject);
-    request.end(origin ? "{}" : undefined);
-  });
+function uploadForm(files: Array<[string, Buffer]>, fields: Record<string, string> = {}): FormData {
+  const form = new FormData();
+  for (const [name, value] of Object.entries(fields)) form.append(name, value);
+  for (const [name, data] of files) form.append("files", new Blob([data]), name);
+  return form;
+}
+
+function post(base: string, path: string, origin: string): Promise<Response> {
+  return fetch(base + path, { method: "POST", headers: { origin, "content-type": "application/json" }, body: "{}" });
 }
 
 test("HTTP uses the store contract and blocks cross-origin writes", async () => {
@@ -44,8 +40,7 @@ test("HTTP uses the store contract and blocks cross-origin writes", async () => 
 
     const importedResponse = await fetch(`${base}/api/import/uploads`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ files: [{ name: "source.png", data: PNG.toString("base64") }], note: "HTTP 导入", tags: ["测试"] }),
+      body: uploadForm([["source.png", PNG]], { note: "HTTP 导入", tags: JSON.stringify(["测试"]) }),
     });
     assert.equal(importedResponse.status, 201);
     const imported = await importedResponse.json() as { item: { id: string; assets: Array<{ id: string }> } };
@@ -69,10 +64,8 @@ test("HTTP uses the store contract and blocks cross-origin writes", async () => 
       headers: { "content-type": "application/json", origin: "https://example.com" },
       body: JSON.stringify({ note: "不应写入" }),
     });
-    assert.equal(blocked.status, 400);
-
-    assert.equal(await requestWithHost(address.port, "/api/health", "evil.example"), 400);
-    assert.equal(await requestWithHost(address.port, "/api/trash/empty", "evil.example", "http://evil.example"), 400);
+    assert.equal(blocked.status, 403);
+    assert.equal((await post(base, "/api/items", base)).status, 201);
 
     const staged = await fetch(`${base}/api/assets/${imported.item.assets[0].id}`, {
       method: "PATCH",
@@ -180,8 +173,7 @@ test("HTTP exports one asset as the original file and several as one zip", async
   const upload = async (name: string, data: Buffer) => {
     const response = await fetch(`${base}/api/import/uploads`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ files: [{ name, data: data.toString("base64") }] }),
+      body: uploadForm([[name, data]]),
     });
     return ((await response.json()) as { item: { assets: Array<{ id: string }> } }).item.assets[0].id;
   };
@@ -216,18 +208,15 @@ test("HTTP exports one asset as the original file and several as one zip", async
   }
 });
 
-test("HTTP accepts the configured public address and still rejects other origins", async () => {
+test("HTTP accepts writes from the public origin only, including sibling subdomains", async () => {
   const root = mkdtempSync(join(tmpdir(), "taste-http-"));
-  const server = createTasteHttpServer({ home: join(root, "runtime"), webRoot: join(root, "web"), publicUrl: "https://lab.example.ts.net", clients: { test: "t".repeat(32) } });
+  const server = createTasteHttpServer({ home: join(root, "runtime"), webRoot: join(root, "web"), publicUrl: "https://lab.example.test/taste" });
   const address = await server.listen(0);
+  const base = `http://127.0.0.1:${address.port}`;
   try {
-    assert.equal(await requestWithHost(address.port, "/api/health", "lab.example.ts.net"), 200);
-    assert.equal(await requestWithHost(address.port, "/api/items", "lab.example.ts.net", "https://lab.example.ts.net"), 201);
-    // 反向代理可能把 Host 改写成回环地址，但浏览器 Origin 仍是公开地址。
-    assert.equal(await requestWithHost(address.port, "/api/items", "127.0.0.1", "https://lab.example.ts.net"), 201);
-    assert.equal(await requestWithHost(address.port, "/api/health", "evil.example"), 400);
-    assert.equal(await requestWithHost(address.port, "/api/items", "lab.example.ts.net", "https://evil.example"), 400);
-    assert.equal(await requestWithHost(address.port, "/api/items", "lab.example.ts.net", "http://lab.example.ts.net"), 400);
+    assert.equal((await post(base, "/api/items", "https://lab.example.test")).status, 201);
+    assert.equal((await post(base, "/api/items", "https://example.test")).status, 403);
+    assert.equal((await post(base, "/api/items", "http://lab.example.test")).status, 403);
   } finally {
     await server.close();
     rmSync(root, { recursive: true, force: true });

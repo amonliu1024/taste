@@ -11,5 +11,5 @@
     "outDir": "dist-node",
     "types": ["node"]
   },
-  "include": ["server/**/*.ts", "cli/**/*.ts"]
+  "include": ["server/**/*.ts"]
 }
