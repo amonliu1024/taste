@@ -34,6 +34,7 @@
   --space-6: 24px;
   --space-8: 32px;
   --space-10: 40px;
+  --topbar-height: 56px;
   --bg: #fcfcfb;
   --surface: rgba(255, 255, 255, 0.96);
   --surface-muted: #f4f4f1;
@@ -68,12 +69,12 @@ input:focus-visible, textarea:focus-visible { border-color: var(--focus); box-sh
   position: sticky;
   top: 0;
   z-index: 20;
-  height: 72px;
+  height: var(--topbar-height);
   display: grid;
   grid-template-columns: 40px minmax(220px, 520px) 1fr;
   align-items: center;
   gap: var(--space-6);
-  padding: 0 var(--space-8);
+  padding-inline: var(--space-6);
   background: rgba(252, 252, 251, 0.88);
   backdrop-filter: blur(20px);
 }
@@ -96,7 +97,7 @@ input:focus-visible, textarea:focus-visible { border-color: var(--focus); box-sh
 }
 .search-wrap:focus-within { background: #fff; border-color: transparent; box-shadow: 0 0 0 2px var(--focus); }
 .search-wrap svg { width: 16px; height: 16px; color: var(--muted); }
-.search-wrap input { width: 100%; border: 0; background: transparent; font-size: var(--text-body); line-height: var(--line-body); box-shadow: none; }
+.search-wrap input { width: 100%; min-width: 0; border: 0; background: transparent; font-size: var(--text-body); line-height: var(--line-body); box-shadow: none; }
 .search-wrap input:focus-visible { border: 0; box-shadow: none; }
 .search-wrap input::placeholder { color: #aaa9a4; }
 .clear-search { width: 24px; height: 24px; padding: var(--space-1); border: 0; background: transparent; color: var(--muted); }
@@ -126,7 +127,7 @@ input:focus-visible, textarea:focus-visible { border-color: var(--focus); box-sh
 /* 形态目录：一行安静的文字索引，当前项用正文色，其余退为次要色，不做按钮底色。 */
 .form-index {
   position: sticky;
-  top: 72px;
+  top: var(--topbar-height);
   z-index: 19;
   display: flex;
   flex-wrap: wrap;
@@ -409,7 +410,7 @@ input:focus-visible, textarea:focus-visible { border-color: var(--focus); box-sh
 @keyframes skeleton-shift { to { background-position-x: -220%; } }
 
 @media (max-width: 780px) {
-  .topbar { grid-template-columns: 36px 1fr auto; gap: var(--space-2); padding: 0 var(--space-3); }
+  .topbar { grid-template-columns: 36px minmax(0, 1fr) auto; gap: var(--space-2); }
   .library-main {
     --library-top: var(--space-3);
     --library-gutter: var(--space-3);
