@@ -398,7 +398,13 @@ export async function createWebsitePreview(url: URL, address: string, directory:
   } catch {
     return null;
   } finally {
-    chrome.kill();
-    await Promise.all([closed, proxy.close()]);
+    // Let Chrome finish writing its profile before the caller removes the directory.
+    const forceClose = globalThis.setTimeout(() => chrome.kill("SIGKILL"), 2_000);
+    try {
+      await send("Browser.close").catch(() => chrome.kill());
+      await Promise.all([closed, proxy.close()]);
+    } finally {
+      clearTimeout(forceClose);
+    }
   }
 }

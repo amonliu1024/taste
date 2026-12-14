@@ -10,6 +10,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import fs from "node:fs/promises";
 import { basename, dirname, extname, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -598,8 +599,15 @@ export class LibraryStore {
         status, body: apply(prepared, duplicateAssetId, capture?.title ?? "", target.hostname),
       }), true);
     } finally {
-      if (prepared) cleanupPreparedIncoming([prepared]);
-      rmSync(directory, { recursive: true, force: true });
+      // Cleanup must not replace a committed receipt or mask a failed capture request.
+      try {
+        if (prepared) cleanupPreparedIncoming([prepared]);
+      } catch (error) {
+        console.warn("Failed to remove temporary screenshot files", error);
+      }
+      await fs.rm(directory, { recursive: true, force: true }).catch((error) => {
+        console.warn("Failed to remove capture directory", error);
+      });
     }
   }
 

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import dns from "node:dns/promises";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import fs from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -80,6 +81,28 @@ test("website URLs are normalized, searchable, and rejected before connecting to
   const restored = await send(firstPath + "/restore", {});
   assert.equal(restored.status, 409);
   assert.equal(server.store.getItem(first.item.id).state, "trash");
+});
+
+test("capture cleanup failure preserves the saved link and its receipt", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "taste-link-cleanup-"));
+  const store = new LibraryStore(home);
+  t.after(() => {
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  t.mock.method(dns, "lookup", async () => []);
+  const cleanup = t.mock.method(fs, "rm", async () => {
+    throw Object.assign(new Error("directory not empty"), { code: "ENOTEMPTY" });
+  });
+  const warning = t.mock.method(console, "warn", () => {});
+  const url = "https://capture.example/design";
+  const request = { key: randomUUID(), digest: url };
+  const saved = await store.addLink(url, {}, request);
+  assert.equal(cleanup.mock.callCount(), 1);
+  assert.equal(warning.mock.callCount(), 1);
+  assert.equal(saved.status, 201);
+  assert.deepEqual(await store.addLink(url, {}, request), saved);
+  assert.deepEqual(store.listItems().map((item) => item.url), [url]);
 });
 
 test("Chrome captures a public destination through the proxy, and recapture replaces only the prior screenshot", async (t) => {
